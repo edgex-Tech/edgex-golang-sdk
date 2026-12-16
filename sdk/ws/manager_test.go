@@ -33,6 +33,7 @@ func TestTradeEventDispatchesByDataGroup(t *testing.T) {
 
 	var accountCalls atomic.Int32
 	var orderCalls atomic.Int32
+	var positionTermCalls atomic.Int32
 	var eventCalls atomic.Int32
 
 	client.OnMessage("account", func(message []byte) {
@@ -40,6 +41,9 @@ func TestTradeEventDispatchesByDataGroup(t *testing.T) {
 	})
 	client.OnMessage("order", func(message []byte) {
 		orderCalls.Add(1)
+	})
+	client.OnMessage("positionTermList", func(message []byte) {
+		positionTermCalls.Add(1)
 	})
 	client.OnMessage("trade-event", func(message []byte) {
 		eventCalls.Add(1)
@@ -53,8 +57,9 @@ func TestTradeEventDispatchesByDataGroup(t *testing.T) {
 			"time":1773832863190,
 			"accountId":0,
 			"data":{
-				"account":[{"id":"1"}],
-				"order":[{"orderId":"2"}]
+				"account":[{"id":"1","positionMode":"HEDGE"}],
+				"order":[{"orderId":"2","positionSide":"LONG","fillType":"NORMAL"}],
+				"positionTermList":[{"termCount":4,"positionSide":"SHORT","lastCloseFillType":"LIQUIDATE_HEDGE"}]
 			}
 		}
 	}`)
@@ -87,5 +92,8 @@ func TestTradeEventDispatchesByDataGroup(t *testing.T) {
 	}
 	if orderCalls.Load() != 1 {
 		t.Fatalf("expected order handler to be called once, got %d", orderCalls.Load())
+	}
+	if positionTermCalls.Load() != 1 {
+		t.Fatalf("expected positionTermList handler to be called once, got %d", positionTermCalls.Load())
 	}
 }

@@ -138,6 +138,9 @@ func (c *Client) GetPositionTransactionPage(ctx context.Context, params GetPosit
 	if params.FilterOpenOnly != nil {
 		queryParams["filterOpenOnly"] = fmt.Sprintf("%v", *params.FilterOpenOnly)
 	}
+	if len(params.FilterPositionSideList) > 0 {
+		queryParams["filterPositionSideList"] = internal.JoinStrings(params.FilterPositionSideList)
+	}
 
 	resp, err := c.c.HttpRequest(url, "GET", nil, queryParams)
 	if err != nil {
@@ -185,6 +188,9 @@ func (c *Client) GetCollateralTransactionPage(ctx context.Context, params GetCol
 	if params.FilterEndCreatedTime > 0 {
 		queryParams["filterEndCreatedTimeExclusive"] = strconv.FormatInt(params.FilterEndCreatedTime, 10)
 	}
+	if len(params.FilterPositionSideList) > 0 {
+		queryParams["filterPositionSideList"] = internal.JoinStrings(params.FilterPositionSideList)
+	}
 
 	resp, err := c.c.HttpRequest(url, "GET", nil, queryParams)
 	if err != nil {
@@ -209,16 +215,27 @@ func (c *Client) GetCollateralTransactionPage(ctx context.Context, params GetCol
 	return &result, nil
 }
 
-// GetPositionByContractID gets position information for specific contracts
-func (c *Client) GetPositionByContractID(ctx context.Context, contractIDs []string) (*ListPositionResponse, error) {
-	if len(contractIDs) == 0 {
+// GetPositionByContractID gets position information for specific contracts, optionally filtered by position sides.
+func (c *Client) GetPositionByContractID(ctx context.Context, contractIDs []string, filterPositionSideList ...string) (*ListPositionResponse, error) {
+	return c.GetPositionByContractIDWithParams(ctx, GetPositionByContractIDParams{
+		ContractIDList:         contractIDs,
+		FilterPositionSideList: filterPositionSideList,
+	})
+}
+
+// GetPositionByContractIDWithParams gets position information for specific contracts with optional filters.
+func (c *Client) GetPositionByContractIDWithParams(ctx context.Context, params GetPositionByContractIDParams) (*ListPositionResponse, error) {
+	if len(params.ContractIDList) == 0 {
 		return nil, fmt.Errorf("at least one contractId is required")
 	}
 
 	url := fmt.Sprintf("%s/api/v2/private/account/getPositionByContractId", c.c.GetBaseURL())
 	queryParams := map[string]string{
 		"accountId":      strconv.FormatInt(c.c.GetAccountID(), 10),
-		"contractIdList": internal.JoinStrings(contractIDs),
+		"contractIdList": internal.JoinStrings(params.ContractIDList),
+	}
+	if len(params.FilterPositionSideList) > 0 {
+		queryParams["filterPositionSideList"] = internal.JoinStrings(params.FilterPositionSideList)
 	}
 
 	resp, err := c.c.HttpRequest(url, "GET", nil, queryParams)
@@ -269,6 +286,9 @@ func (c *Client) GetPositionTermPage(ctx context.Context, params GetPositionTerm
 	}
 	if params.FilterEndCreatedTime > 0 {
 		queryParams["filterEndCreatedTimeExclusive"] = strconv.FormatInt(params.FilterEndCreatedTime, 10)
+	}
+	if len(params.FilterPositionSideList) > 0 {
+		queryParams["filterPositionSideList"] = internal.JoinStrings(params.FilterPositionSideList)
 	}
 
 	resp, err := c.c.HttpRequest(url, "GET", nil, queryParams)
@@ -684,6 +704,75 @@ func (c *Client) GetAccountPage(ctx context.Context, params GetAccountPageParams
 
 	if result.Code != "SUCCESS" {
 		return nil, fmt.Errorf("request failed with code: %s", result.Code)
+	}
+
+	return &result, nil
+}
+
+// GetPositionMode gets the account position mode (ONE_WAY or HEDGE).
+func (c *Client) GetPositionMode(ctx context.Context) (*GetPositionModeResponse, error) {
+	url := fmt.Sprintf("%s/api/v2/private/account/getPositionMode", c.c.GetBaseURL())
+	queryParams := map[string]string{
+		"accountId": strconv.FormatInt(c.c.GetAccountID(), 10),
+	}
+
+	resp, err := c.c.HttpRequest(url, "GET", nil, queryParams)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get position mode: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	var result GetPositionModeResponse
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+
+	if result.Code != "SUCCESS" {
+		return nil, fmt.Errorf("request failed with code: %s, msg: %s, errorParam: %v", result.Code, result.ErrorMsg, result.ErrorParam)
+	}
+
+	return &result, nil
+}
+
+// SetPositionMode updates the account position mode (ONE_WAY or HEDGE).
+// Uses HMAC authentication only (no EIP-712 L2 signature).
+func (c *Client) SetPositionMode(ctx context.Context, params *SetPositionModeParams) (*AccountResponse, error) {
+	if params == nil {
+		return nil, fmt.Errorf("params is nil")
+	}
+	if params.PositionMode == "" {
+		return nil, fmt.Errorf("positionMode is required")
+	}
+
+	url := fmt.Sprintf("%s/api/v2/private/account/setPositionMode", c.c.GetBaseURL())
+	data := map[string]interface{}{
+		"accountId":    strconv.FormatInt(c.c.GetAccountID(), 10),
+		"positionMode": params.PositionMode,
+	}
+
+	resp, err := c.c.HttpRequest(url, "POST", data, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to set position mode: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	var result AccountResponse
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+
+	if result.Code != "SUCCESS" {
+		return nil, fmt.Errorf("request failed with code: %s, msg: %s, errorParam: %v", result.Code, result.ErrorMsg, result.ErrorParam)
 	}
 
 	return &result, nil

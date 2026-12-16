@@ -1,17 +1,46 @@
 package account
 
+// PositionMode represents the account-level position mode (ONE_WAY or HEDGE).
+type PositionMode = string
+
+const (
+	PositionModeOneWay PositionMode = "ONE_WAY"
+	PositionModeHedge  PositionMode = "HEDGE"
+)
+
+// PositionSide represents the hedge-mode position row (BOTH, LONG, or SHORT).
+type PositionSide = string
+
+const (
+	PositionSideBoth  PositionSide = "BOTH"
+	PositionSideLong  PositionSide = "LONG"
+	PositionSideShort PositionSide = "SHORT"
+)
+
+// FillType represents how an order or position flow was filled.
+type FillType = string
+
+const (
+	FillTypeNormal         FillType = "NORMAL"
+	FillTypeLiquidateHedge FillType = "LIQUIDATE_HEDGE"
+)
+
 // PositionTransaction represents a position transaction
 type PositionTransaction struct {
-	Id          *string `json:"id,omitempty"`
-	UserId      *string `json:"userId,omitempty"`
-	AccountId   *string `json:"accountId,omitempty"`
-	ContractId  *string `json:"contractId,omitempty"`
-	CoinId      *string `json:"coinId,omitempty"`
-	Type        *string `json:"type,omitempty"`
-	Size        *string `json:"size,omitempty"`
-	Price       *string `json:"price,omitempty"`
-	Fee         *string `json:"fee,omitempty"`
-	CreatedTime *string `json:"createdTime,omitempty"`
+	Id                   *string `json:"id,omitempty"`
+	UserId               *string `json:"userId,omitempty"`
+	AccountId            *string `json:"accountId,omitempty"`
+	ContractId           *string `json:"contractId,omitempty"`
+	CoinId               *string `json:"coinId,omitempty"`
+	Type                 *string `json:"type,omitempty"`
+	Size                 *string `json:"size,omitempty"`
+	Price                *string `json:"price,omitempty"`
+	Fee                  *string `json:"fee,omitempty"`
+	CreatedTime          *string `json:"createdTime,omitempty"`
+	PositionSide         *string `json:"positionSide,omitempty"`
+	FillType             *string `json:"fillType,omitempty"`
+	TermCount            *int32  `json:"termCount,omitempty"`
+	ReverseOpenTermCount *int32  `json:"reverseOpenTermCount,omitempty"`
 }
 
 // PageDataPositionTransaction represents paginated position transaction data
@@ -22,13 +51,14 @@ type PageDataPositionTransaction struct {
 
 // CollateralTransaction represents a collateral transaction
 type CollateralTransaction struct {
-	Id          *string `json:"id,omitempty"`
-	UserId      *string `json:"userId,omitempty"`
-	AccountId   *string `json:"accountId,omitempty"`
-	CoinId      *string `json:"coinId,omitempty"`
-	Type        *string `json:"type,omitempty"`
-	Amount      *string `json:"amount,omitempty"`
-	CreatedTime *string `json:"createdTime,omitempty"`
+	Id           *string `json:"id,omitempty"`
+	UserId       *string `json:"userId,omitempty"`
+	AccountId    *string `json:"accountId,omitempty"`
+	CoinId       *string `json:"coinId,omitempty"`
+	Type         *string `json:"type,omitempty"`
+	Amount       *string `json:"amount,omitempty"`
+	CreatedTime  *string `json:"createdTime,omitempty"`
+	PositionSide *string `json:"positionSide,omitempty"`
 }
 
 // PageDataCollateralTransaction represents paginated collateral transaction data
@@ -39,15 +69,18 @@ type PageDataCollateralTransaction struct {
 
 // PositionTerm represents a position term
 type PositionTerm struct {
-	Id             *string `json:"id,omitempty"`
-	UserId         *string `json:"userId,omitempty"`
-	AccountId      *string `json:"accountId,omitempty"`
-	ContractId     *string `json:"contractId,omitempty"`
-	CoinId         *string `json:"coinId,omitempty"`
-	IsLongPosition *bool   `json:"isLongPosition,omitempty"`
-	Size           *string `json:"size,omitempty"`
-	Price          *string `json:"price,omitempty"`
-	CreatedTime    *string `json:"createdTime,omitempty"`
+	Id                *string `json:"id,omitempty"`
+	UserId            *string `json:"userId,omitempty"`
+	AccountId         *string `json:"accountId,omitempty"`
+	ContractId        *string `json:"contractId,omitempty"`
+	CoinId            *string `json:"coinId,omitempty"`
+	TermCount         *int32  `json:"termCount,omitempty"`
+	IsLongPosition    *bool   `json:"isLongPosition,omitempty"`
+	Size              *string `json:"size,omitempty"`
+	Price             *string `json:"price,omitempty"`
+	CreatedTime       *string `json:"createdTime,omitempty"`
+	PositionSide      *string `json:"positionSide,omitempty"`
+	LastCloseFillType *string `json:"lastCloseFillType,omitempty"`
 }
 
 // PageDataPositionTerm represents paginated position term data
@@ -73,9 +106,18 @@ type PageDataAccountAssetSnapshot struct {
 	NextPageOffsetData *string                `json:"nextPageOffsetData,omitempty"`
 }
 
+// PositionDeleverageLight represents the ADL light for a single (contract, positionSide) row.
+type PositionDeleverageLight struct {
+	ContractID   string `json:"contractId,omitempty"`
+	PositionSide string `json:"positionSide,omitempty"`
+	LightNumber  int32  `json:"lightNumber,omitempty"`
+}
+
 // GetAccountDeleverageLight represents account deleverage light information
 type GetAccountDeleverageLight struct {
-	DeleverageLevel *string `json:"deleverageLevel,omitempty"`
+	DeleverageLevel                    *string                   `json:"deleverageLevel,omitempty"`
+	PositionContractIDToLightNumberMap map[string]int32          `json:"positionContractIdToLightNumberMap,omitempty"`
+	PositionLightList                  []PositionDeleverageLight `json:"positionLightList,omitempty"`
 }
 
 // GetAccountAssetResponse represents the response for GetAccountAsset
@@ -126,6 +168,7 @@ type Position struct {
 	IsolatedMargin       string        `json:"isolatedMargin,omitempty"`
 	AdjustedMargin       string        `json:"adjustedMargin,omitempty"`
 	IsLiquidating        *bool         `json:"isLiquidating,omitempty"`
+	PositionSide         string        `json:"positionSide,omitempty"`
 }
 
 // Collateral represents collateral information
@@ -159,6 +202,7 @@ type GetPositionTransactionPageParams struct {
 	FilterEndCreatedTime   int64
 	FilterCloseOnly        *bool
 	FilterOpenOnly         *bool
+	FilterPositionSideList []string
 }
 
 // PageDataPositionTransactionResponse represents paginated position transactions
@@ -177,6 +221,7 @@ type GetCollateralTransactionPageParams struct {
 	FilterTypeList         []string
 	FilterStartCreatedTime int64
 	FilterEndCreatedTime   int64
+	FilterPositionSideList []string
 }
 
 // PageDataCollateralTransactionResponse represents paginated collateral transactions
@@ -196,6 +241,13 @@ type GetPositionTermPageParams struct {
 	FilterIsLongPosition   *bool
 	FilterStartCreatedTime int64
 	FilterEndCreatedTime   int64
+	FilterPositionSideList []string
+}
+
+// GetPositionByContractIDParams represents the parameters for GetPositionByContractIDWithParams.
+type GetPositionByContractIDParams struct {
+	ContractIDList         []string
+	FilterPositionSideList []string
 }
 
 // PageDataPositionTermResponse represents paginated position terms
@@ -244,6 +296,7 @@ type Account struct {
 	Status                    string                  `json:"status,omitempty"`
 	IsLiquidating             *bool                   `json:"isLiquidating,omitempty"`
 	ContractIDToMarginMode    map[string]string       `json:"contractIdToMarginMode,omitempty"`
+	PositionMode              string                  `json:"positionMode,omitempty"`
 	CreatedTime               string                  `json:"createdTime,omitempty"`
 	UpdatedTime               string                  `json:"updatedTime,omitempty"`
 }
@@ -287,6 +340,7 @@ type PositionAsset struct {
 	LiquidationPrice      string `json:"liquidationPrice,omitempty"`
 	BankruptcyPrice       string `json:"bankruptcyPrice,omitempty"`
 	MaxWithdrawableAmount string `json:"maxWithdrawableAmount,omitempty"`
+	PositionSide          string `json:"positionSide,omitempty"`
 }
 
 // CollateralAsset represents account-level asset information.
@@ -378,6 +432,27 @@ type SetMarginModeResponse struct {
 	ErrorParam interface{}            `json:"errorParam"`
 	ErrorMsg   string                 `json:"msg"`
 }
+
+// PositionModeData represents the response data for GetPositionMode.
+type PositionModeData struct {
+	PositionMode string `json:"positionMode,omitempty"`
+}
+
+// GetPositionModeResponse represents the response for GetPositionMode.
+type GetPositionModeResponse struct {
+	Code       string            `json:"code"`
+	Data       *PositionModeData `json:"data"`
+	ErrorParam interface{}       `json:"errorParam"`
+	ErrorMsg   string            `json:"msg"`
+}
+
+// SetPositionModeParams represents the parameters for SetPositionMode.
+type SetPositionModeParams struct {
+	PositionMode string
+}
+
+// SetPositionModeResponse represents the response for SetPositionMode (same Account shape as GetAccountByID).
+type SetPositionModeResponse = AccountResponse
 
 // GetAccountPageParams represents params for v2 account page retrieval.
 type GetAccountPageParams struct {
