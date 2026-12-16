@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -436,6 +437,17 @@ func (c *Client) getValue(data interface{}) string {
 		}
 		return strings.Join(pairs, "&")
 	default:
+		rv := reflect.ValueOf(v)
+		if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() != reflect.Uint8 {
+			if rv.Len() == 0 {
+				return ""
+			}
+			values := make([]string, 0, rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				values = append(values, c.getValue(rv.Index(i).Interface()))
+			}
+			return strings.Join(values, "&")
+		}
 		return fmt.Sprintf("%v", v)
 	}
 }
@@ -619,9 +631,14 @@ func (c *Client) GetSpotDepositData(ctx context.Context, params unified_asset.Cr
 	return c.UnifiedAsset.GetSpotDepositData(ctx, params)
 }
 
-// GetMaxOrderSize gets the maximum order size for a given contract and price
-func (c *Client) GetMaxOrderSize(ctx context.Context, contractID string, price decimal.Decimal) (*order.ResultGetMaxCreateOrderSize, error) {
-	return c.Order.GetMaxOrderSize(ctx, contractID, price)
+// GetMaxOrderSize gets the maximum order size for a given contract and price, optionally for a hedge positionSide.
+func (c *Client) GetMaxOrderSize(ctx context.Context, contractID string, price decimal.Decimal, positionSide ...string) (*order.ResultGetMaxCreateOrderSize, error) {
+	return c.Order.GetMaxOrderSize(ctx, contractID, price, positionSide...)
+}
+
+// GetMaxOrderSizeWithParams gets the maximum order size using explicit request parameters.
+func (c *Client) GetMaxOrderSizeWithParams(ctx context.Context, params *order.GetMaxOrderSizeParams) (*order.ResultGetMaxCreateOrderSize, error) {
+	return c.Order.GetMaxOrderSizeWithParams(ctx, params)
 }
 
 // CancelOrder cancels a specific order
@@ -699,9 +716,14 @@ func (c *Client) GetAccountAssetSnapshotPage(ctx context.Context, params account
 	return c.Account.GetAccountAssetSnapshotPage(ctx, params)
 }
 
-// GetPositionByContractID gets positions by contract IDs
-func (c *Client) GetPositionByContractID(ctx context.Context, contractIDs []string) (*account.ListPositionResponse, error) {
-	return c.Account.GetPositionByContractID(ctx, contractIDs)
+// GetPositionByContractID gets positions by contract IDs, optionally filtered by position sides.
+func (c *Client) GetPositionByContractID(ctx context.Context, contractIDs []string, filterPositionSideList ...string) (*account.ListPositionResponse, error) {
+	return c.Account.GetPositionByContractID(ctx, contractIDs, filterPositionSideList...)
+}
+
+// GetPositionByContractIDWithParams gets positions by contract IDs with explicit filter parameters.
+func (c *Client) GetPositionByContractIDWithParams(ctx context.Context, params account.GetPositionByContractIDParams) (*account.ListPositionResponse, error) {
+	return c.Account.GetPositionByContractIDWithParams(ctx, params)
 }
 
 // GetCollateralByCoinID gets collaterals by coin IDs
@@ -788,6 +810,16 @@ func (c *Client) SetMarginMode(ctx context.Context, params *account.SetMarginMod
 	}
 
 	return c.Account.SetMarginMode(ctx, params, metadataResp.Data)
+}
+
+// GetPositionMode gets the account position mode (ONE_WAY or HEDGE).
+func (c *Client) GetPositionMode(ctx context.Context) (*account.GetPositionModeResponse, error) {
+	return c.Account.GetPositionMode(ctx)
+}
+
+// SetPositionMode updates the account position mode (ONE_WAY or HEDGE).
+func (c *Client) SetPositionMode(ctx context.Context, params *account.SetPositionModeParams) (*account.AccountResponse, error) {
+	return c.Account.SetPositionMode(ctx, params)
 }
 
 // CreateMarketOrder creates a new market order with the given parameters

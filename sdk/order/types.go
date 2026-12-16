@@ -1,6 +1,10 @@
 package order
 
-import "time"
+import (
+	"time"
+
+	"github.com/shopspring/decimal"
+)
 
 // TimeInForce constants
 type TimeInForce string
@@ -17,6 +21,23 @@ const (
 const (
 	OrderSideBuy  = "BUY"
 	OrderSideSell = "SELL"
+)
+
+// PositionSide represents the hedge-mode position row (BOTH, LONG, or SHORT).
+type PositionSide = string
+
+const (
+	PositionSideBoth  PositionSide = "BOTH"
+	PositionSideLong  PositionSide = "LONG"
+	PositionSideShort PositionSide = "SHORT"
+)
+
+// FillType represents how an order or fill was executed.
+type FillType = string
+
+const (
+	FillTypeNormal         FillType = "NORMAL"
+	FillTypeLiquidateHedge FillType = "LIQUIDATE_HEDGE"
 )
 
 // Response code constants
@@ -82,6 +103,7 @@ type OrderFillTransaction struct {
 	CoinId          *string `json:"coinId,omitempty"`
 	ContractId      *string `json:"contractId,omitempty"`
 	Side            *string `json:"side,omitempty"`
+	PositionSide    *string `json:"positionSide,omitempty"`
 	FillPrice       *string `json:"fillPrice,omitempty"`
 	FillSize        *string `json:"fillSize,omitempty"`
 	FillValue       *string `json:"fillValue,omitempty"`
@@ -160,6 +182,8 @@ type Order struct {
 	CumApprovedFee            *string      `json:"cumApprovedFee,omitempty"`
 	CreatedTime               *string      `json:"createdTime,omitempty"`
 	UpdatedTime               *string      `json:"updatedTime,omitempty"`
+	PositionSide              *string      `json:"positionSide,omitempty"`
+	FillType                  *string      `json:"fillType,omitempty"`
 }
 
 // PageDataOrder represents paginated order data
@@ -176,13 +200,14 @@ type PageDataOrderFillTransaction struct {
 
 // Common filter types used across different order APIs
 type OrderFilterParams struct {
-	FilterCoinIdList     []string // Filter by coin IDs, empty means all coins
-	FilterContractIdList []string // Filter by contract IDs, empty means all contracts
-	FilterTypeList       []string // Filter by order types
-	FilterStatusList     []string // Filter by order statuses
-	FilterIsLiquidate    *bool    // Filter by liquidation status
-	FilterIsDeleverage   *bool    // Filter by deleverage status
-	FilterIsPositionTpsl *bool    // Filter by position take-profit/stop-loss status
+	FilterCoinIdList       []string // Filter by coin IDs, empty means all coins
+	FilterContractIdList   []string // Filter by contract IDs, empty means all contracts
+	FilterTypeList         []string // Filter by order types
+	FilterStatusList       []string // Filter by order statuses
+	FilterIsLiquidate      *bool    // Filter by liquidation status
+	FilterIsDeleverage     *bool    // Filter by deleverage status
+	FilterIsPositionTpsl   *bool    // Filter by position take-profit/stop-loss status
+	FilterPositionSideList []string // Filter by position sides (BOTH, LONG, SHORT)
 }
 
 // Common pagination parameters
@@ -233,6 +258,7 @@ type CreateOrderParams struct {
 	ClientOrderId *string   `json:"clientOrderId"`
 	TimeInForce   string    `json:"timeInForce,omitempty"`
 	ReduceOnly    bool      `json:"reduceOnly,omitempty"`
+	PositionSide  string    `json:"positionSide,omitempty"` // Hedge-mode position row: BOTH, LONG, or SHORT (omitted when empty)
 
 	// Conditional order fields (for STOP_LIMIT, STOP_MARKET, TAKE_PROFIT_LIMIT, TAKE_PROFIT_MARKET)
 	TriggerPrice     string `json:"triggerPrice,omitempty"`     // Trigger price for conditional orders
@@ -256,9 +282,17 @@ type CreateOrderParams struct {
 
 // CancelOrderParams represents parameters for canceling orders
 type CancelOrderParams struct {
-	OrderId    string // Order ID to cancel
-	ClientId   string // Client order ID to cancel
-	ContractId string // Contract ID for canceling all orders
+	OrderId                string   // Order ID to cancel
+	ClientId               string   // Client order ID to cancel
+	ContractId             string   // Contract ID for canceling all orders
+	FilterPositionSideList []string // Filter by position sides for cancelAllOrder (BOTH, LONG, SHORT)
+}
+
+// GetMaxOrderSizeParams represents parameters for GetMaxOrderSizeWithParams.
+type GetMaxOrderSizeParams struct {
+	ContractId   string
+	Price        decimal.Decimal
+	PositionSide string // Optional hedge-mode position row: BOTH, LONG, or SHORT
 }
 
 // ResultCreateOrder represents the result of creating an order
