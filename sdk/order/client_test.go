@@ -256,3 +256,430 @@ func TestParseResolutionDecimalSupportsHexAndFallback(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "1000000000", res.String())
 }
+
+func testAmendmentMetaData() *metadatapkg.MetaData {
+	return &metadatapkg.MetaData{
+		Global: &metadatapkg.Global{
+			NativeChainId:        "42161",
+			ContractAddress:      "0x0000000000000000000000000000000000000001",
+			ChasePriceBoundRatio: "0.05",
+		},
+		CoinList: []metadatapkg.Coin{
+			{CoinId: "2", Resolution: "1000000"},
+		},
+		ContractList: []metadatapkg.Contract{
+			{
+				ContractId:  "10000001",
+				QuoteCoinId: "2",
+				Resolution:  "1000",
+				TickSize:    "0.1",
+			},
+		},
+	}
+}
+
+func TestAmendOrderSignsAndPostsRequest(t *testing.T) {
+	var gotPath string
+	var gotBody map[string]interface{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		defer r.Body.Close()
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":"SUCCESS","data":{"orderId":"2002","clientRequestId":"amend-1","type":"AMEND","status":"PENDING"}}`))
+	}))
+	defer srv.Close()
+
+	privKey := "0x59c6995e998f97a5a0044966f0945380f7d7f4fbcbe8f85f8f19853f51e7f7b4"
+	mockCli := newMockClient(12345, privKey, srv.URL, func(urlStr, method string, data map[string]interface{}, params map[string]string) (*http.Response, error) {
+		payload, _ := json.Marshal(data)
+		req, _ := http.NewRequest(method, urlStr, bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		return srv.Client().Do(req)
+	})
+
+	client := NewClient(mockCli)
+	orderHash := "0x" + strings.Repeat("ab", 32)
+
+	res, err := client.AmendOrder(context.Background(), &AmendOrderParams{
+		ContractId:       "10000001",
+		OrderId:          "2002",
+		Price:            "101.50",
+		Size:             "3.25",
+		TriggerPrice:     "99.00",
+		TriggerPriceType: string(TriggerPriceType_ORACLE_PRICE),
+		ClientRequestId:  "amend-1",
+		L2ExpireTime:     1893456000000,
+		L2OrderHash:      orderHash,
+	}, testAmendmentMetaData())
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.NotNil(t, res.Data)
+	assert.Equal(t, "/api/v2/private/order/amendOrder", gotPath)
+	assert.Equal(t, "12345", gotBody["accountId"])
+	assert.Equal(t, "2002", gotBody["orderId"])
+	assert.Equal(t, "amend-1", gotBody["clientRequestId"])
+	assert.Equal(t, "101.50", gotBody["price"])
+	assert.Equal(t, "3.25", gotBody["size"])
+	assert.Equal(t, "99.00", gotBody["triggerPrice"])
+	assert.Equal(t, "ORACLE_PRICE", gotBody["triggerPriceType"])
+	assert.Equal(t, orderHash, gotBody["l2OrderHash"])
+	assert.Equal(t, strconv.FormatInt(internal.CalcNonce("amend-1"), 10), gotBody["l2Nonce"])
+	assert.Equal(t, "1893456000000", gotBody["l2ExpireTime"])
+	assert.Equal(t, "0xbe634077aeef961ab8f81ca96ac138b3e5fa9bdd04b1b503dd12f334c6ae191c765558dce54cc0dcc12a76e4de7d32f4ecf1d2d10a6ea8a1c724f4900d7b234b1c", gotBody["l2Signature"])
+}
+
+func TestAmendOrderWithoutOrderHashOmitsOptionalFields(t *testing.T) {
+	var gotBody map[string]interface{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":"SUCCESS","data":{"orderId":"2002","clientRequestId":"amend-2","type":"AMEND","status":"PENDING"}}`))
+	}))
+	defer srv.Close()
+
+	privKey := "0x59c6995e998f97a5a0044966f0945380f7d7f4fbcbe8f85f8f19853f51e7f7b4"
+	mockCli := newMockClient(12345, privKey, srv.URL, func(urlStr, method string, data map[string]interface{}, params map[string]string) (*http.Response, error) {
+		payload, _ := json.Marshal(data)
+		req, _ := http.NewRequest(method, urlStr, bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		return srv.Client().Do(req)
+	})
+
+	client := NewClient(mockCli)
+	_, err := client.AmendOrder(context.Background(), &AmendOrderParams{
+		ContractId:      "10000001",
+		OrderId:         "2002",
+		Price:           "101.50",
+		Size:            "3.25",
+		ClientRequestId: "amend-2",
+		L2ExpireTime:    1893456000000,
+	}, testAmendmentMetaData())
+	require.NoError(t, err)
+	assert.NotContains(t, gotBody, "l2OrderHash")
+	assert.NotContains(t, gotBody, "triggerPrice")
+	assert.NotContains(t, gotBody, "triggerPriceType")
+	assert.Equal(t, "0x80eca71b209819e64e0a2b52659f6a3cc82941f8df6c968d3ef91e30535e29244a14d3c7dfaefb76c541b3d37def9861379672b8b056160db2ea45abc54726ea1c", gotBody["l2Signature"])
+}
+
+func TestChaseOrderSignsAndPostsRequest(t *testing.T) {
+	var gotPath string
+	var gotBody map[string]interface{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		defer r.Body.Close()
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":"SUCCESS","data":{"orderId":"2002","clientRequestId":"chase-1","type":"CHASE","status":"PENDING"}}`))
+	}))
+	defer srv.Close()
+
+	privKey := "0x59c6995e998f97a5a0044966f0945380f7d7f4fbcbe8f85f8f19853f51e7f7b4"
+	mockCli := newMockClient(12345, privKey, srv.URL, func(urlStr, method string, data map[string]interface{}, params map[string]string) (*http.Response, error) {
+		payload, _ := json.Marshal(data)
+		req, _ := http.NewRequest(method, urlStr, bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		return srv.Client().Do(req)
+	})
+
+	client := NewClient(mockCli)
+	orderHash := "0x" + strings.Repeat("ab", 32)
+	res, err := client.ChaseOrder(context.Background(), &ChaseOrderParams{
+		ContractId:      "10000001",
+		OrderId:         "2002",
+		L2PriceBound:    "105.0",
+		ClientRequestId: "chase-1",
+		L2ExpireTime:    1893456000000,
+		L2OrderHash:     orderHash,
+	}, testAmendmentMetaData())
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.NotNil(t, res.Data)
+	assert.Equal(t, "/api/v2/private/order/chaseOrder", gotPath)
+	assert.Equal(t, "12345", gotBody["accountId"])
+	assert.Equal(t, "2002", gotBody["orderId"])
+	assert.Equal(t, "chase-1", gotBody["clientRequestId"])
+	assert.Equal(t, "105.0", gotBody["l2PriceBound"])
+	assert.Equal(t, orderHash, gotBody["l2OrderHash"])
+	assert.Equal(t, "0x9284d7c6c4e140f090d47f995c8301a831703ef1d69bd850a66eb2dfa254f33a729de63cda04afb980941a4db0e6839631eae57b09e006249a1d6dfbf9f794641b", gotBody["l2Signature"])
+}
+
+func TestGetOrderAmendmentByClientOrderId(t *testing.T) {
+	var gotPath string
+	var gotMethod string
+	var gotParams map[string]string
+
+	mockCli := newMockClient(42, "", "https://example.com", func(urlStr, method string, data map[string]interface{}, params map[string]string) (*http.Response, error) {
+		gotMethod = method
+		gotParams = params
+		req, _ := http.NewRequest(method, urlStr, nil)
+		gotPath = req.URL.Path
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"code":"SUCCESS","data":[{"orderId":"2002","clientRequestId":"amend-1","type":"AMEND","status":"APPLIED","l2OrderHash":"0xabcd"}]}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	client := NewClient(mockCli)
+	res, err := client.GetOrderAmendmentByClientOrderId(context.Background(), []string{"amend-1", "chase-1"})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Len(t, res.Data, 1)
+	assert.Equal(t, "GET", gotMethod)
+	assert.Equal(t, "/api/v2/private/order/getOrderAmendmentByClientOrderId", gotPath)
+	assert.Equal(t, "42", gotParams["accountId"])
+	assert.Equal(t, "amend-1,chase-1", gotParams["clientRequestIdList"])
+	assert.Equal(t, "APPLIED", *res.Data[0].Status)
+	assert.Equal(t, "0xabcd", *res.Data[0].L2OrderHash)
+}
+
+func TestCalculateChasePriceBound(t *testing.T) {
+	ratio := decimal.RequireFromString("0.05")
+	tick := decimal.RequireFromString("0.1")
+
+	bound, err := CalculateChasePriceBound(OrderSideBuy, decimal.RequireFromString("100.00"), tick, ratio)
+	require.NoError(t, err)
+	assert.Equal(t, "105", bound)
+
+	bound, err = CalculateChasePriceBound(OrderSideSell, decimal.RequireFromString("100.00"), tick, ratio)
+	require.NoError(t, err)
+	assert.Equal(t, "95", bound)
+
+	bound, err = CalculateChasePriceBound(OrderSideBuy, decimal.RequireFromString("100.15"), tick, ratio)
+	require.NoError(t, err)
+	assert.Equal(t, "105.1", bound)
+
+	bound, err = CalculateChasePriceBound(OrderSideSell, decimal.RequireFromString("100.15"), tick, ratio)
+	require.NoError(t, err)
+	assert.Equal(t, "95.2", bound)
+}
+
+func TestCreateOrderCachesLocalOrderHashForAmendAndChase(t *testing.T) {
+	var bodies []map[string]interface{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var body map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/createOrder") {
+			// Server omits orderHash; SDK still caches locally computed EIP-712 digest.
+			_, _ = w.Write([]byte(`{"code":"SUCCESS","data":{"orderId":"3003"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":"SUCCESS","data":{"orderId":"3003","status":"AMENDMENT_ACCEPTED"}}`))
+	}))
+	defer srv.Close()
+
+	privKey := "0x59c6995e998f97a5a0044966f0945380f7d7f4fbcbe8f85f8f19853f51e7f7b4"
+	mockCli := newMockClient(12345, privKey, srv.URL, func(urlStr, method string, data map[string]interface{}, params map[string]string) (*http.Response, error) {
+		payload, _ := json.Marshal(data)
+		req, _ := http.NewRequest(method, urlStr, bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		return srv.Client().Do(req)
+	})
+
+	client := NewClient(mockCli)
+	meta := testAmendmentMetaData()
+	meta.ContractList[0].DefaultTakerFeeRate = "0.0005"
+	meta.ContractList[0].DefaultMakerFeeRate = "0.0002"
+
+	clientOrderID := "co-3003"
+	_, err := client.CreateOrder(context.Background(), &CreateOrderParams{
+		ContractId:    "10000001",
+		Price:         "100.00",
+		Size:          "1.0",
+		Type:          OrderTypeLimit,
+		Side:          OrderSideBuy,
+		ClientOrderId: &clientOrderID,
+	}, meta, decimal.RequireFromString("100.00"))
+	require.NoError(t, err)
+
+	_, err = client.AmendOrder(context.Background(), &AmendOrderParams{
+		ContractId:      "10000001",
+		OrderId:         "3003",
+		Price:           "101.00",
+		Size:            "1.0",
+		ClientRequestId: "amend-cached-1",
+		L2ExpireTime:    1893456000000,
+	}, meta)
+	require.NoError(t, err)
+
+	_, err = client.ChaseOrder(context.Background(), &ChaseOrderParams{
+		ContractId:      "10000001",
+		OrderId:         "3003",
+		L2PriceBound:    "105.00",
+		ClientRequestId: "chase-cached-1",
+		L2ExpireTime:    1893456000000,
+	}, meta)
+	require.NoError(t, err)
+
+	require.Len(t, bodies, 3)
+	amendHash, ok := bodies[1]["l2OrderHash"].(string)
+	require.True(t, ok)
+	assert.True(t, strings.HasPrefix(amendHash, "0x"))
+	assert.Len(t, amendHash, 66)
+	assert.Equal(t, amendHash, bodies[2]["l2OrderHash"])
+}
+
+func TestGetOrdersByIDCachesOrderHashForAmend(t *testing.T) {
+	orderHash := "0x" + strings.Repeat("42", 32)
+	var gotAmendBody map[string]interface{}
+
+	mockCli := newMockClient(12345, "0x59c6995e998f97a5a0044966f0945380f7d7f4fbcbe8f85f8f19853f51e7f7b4", "https://example.com", func(urlStr, method string, data map[string]interface{}, params map[string]string) (*http.Response, error) {
+		if strings.Contains(urlStr, "/getOrderById") {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"code":"SUCCESS","data":[{"id":"4004","orderHash":"` + orderHash + `"}]}`)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		gotAmendBody = data
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"code":"SUCCESS","data":{"orderId":"4004","status":"AMENDMENT_ACCEPTED"}}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	client := NewClient(mockCli)
+	_, err := client.GetOrdersByID(context.Background(), []string{"4004"})
+	require.NoError(t, err)
+
+	_, err = client.AmendOrder(context.Background(), &AmendOrderParams{
+		ContractId:      "10000001",
+		OrderId:         "4004",
+		Price:           "102.00",
+		Size:            "1.0",
+		ClientRequestId: "amend-from-read-1",
+		L2ExpireTime:    1893456000000,
+	}, testAmendmentMetaData())
+	require.NoError(t, err)
+	assert.Equal(t, orderHash, gotAmendBody["l2OrderHash"])
+}
+
+func TestChaseOrderAutoCalculatesPriceBoundFromSideAndBestPrice(t *testing.T) {
+	var gotBodies []map[string]interface{}
+
+	mockCli := newMockClient(12345, "0x59c6995e998f97a5a0044966f0945380f7d7f4fbcbe8f85f8f19853f51e7f7b4", "https://example.com", func(urlStr, method string, data map[string]interface{}, params map[string]string) (*http.Response, error) {
+		gotBodies = append(gotBodies, data)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"code":"SUCCESS","data":{"orderId":"2002","type":"CHASE","status":"AMENDMENT_ACCEPTED"}}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	client := NewClient(mockCli)
+	meta := testAmendmentMetaData()
+
+	_, err := client.ChaseOrder(context.Background(), &ChaseOrderParams{
+		ContractId:      "10000001",
+		OrderId:         "2002",
+		Side:            OrderSideBuy,
+		BestPrice:       "100.15",
+		ClientRequestId: "chase-auto-buy",
+		L2ExpireTime:    1893456000000,
+	}, meta)
+	require.NoError(t, err)
+	require.Len(t, gotBodies, 1)
+	assert.Equal(t, "105.1", gotBodies[0]["l2PriceBound"])
+
+	_, err = client.ChaseOrder(context.Background(), &ChaseOrderParams{
+		ContractId:      "10000001",
+		OrderId:         "2003",
+		Side:            OrderSideSell,
+		BestPrice:       "100.15",
+		PriceBoundRatio: "0.02",
+		ClientRequestId: "chase-auto-sell",
+		L2ExpireTime:    1893456000000,
+	}, meta)
+	require.NoError(t, err)
+	require.Len(t, gotBodies, 2)
+	assert.Equal(t, "98.2", gotBodies[1]["l2PriceBound"])
+
+	_, err = client.ChaseOrder(context.Background(), &ChaseOrderParams{
+		ContractId: "10000001",
+		OrderId:    "2004",
+	}, meta)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "l2PriceBound")
+}
+
+func TestPartialAmendAndChaseReuseAndInvalidateCachedState(t *testing.T) {
+	var gotBodies []map[string]interface{}
+
+	mockCli := newMockClient(12345, "0x59c6995e998f97a5a0044966f0945380f7d7f4fbcbe8f85f8f19853f51e7f7b4", "https://example.com", func(urlStr, method string, data map[string]interface{}, params map[string]string) (*http.Response, error) {
+		gotBodies = append(gotBodies, data)
+		if strings.Contains(urlStr, "/createOrder") {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"code":"SUCCESS","data":{"orderId":"6006"}}`)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"code":"SUCCESS","data":{"orderId":"6006","status":"AMENDMENT_ACCEPTED"}}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	client := NewClient(mockCli)
+	meta := testAmendmentMetaData()
+	meta.ContractList[0].DefaultTakerFeeRate = "0.0005"
+	meta.ContractList[0].DefaultMakerFeeRate = "0.0002"
+
+	coID := "co-6006"
+	_, err := client.CreateOrder(context.Background(), &CreateOrderParams{
+		ContractId:    "10000001",
+		Price:         "100.00",
+		Size:          "1.5",
+		Type:          OrderTypeLimit,
+		Side:          OrderSideBuy,
+		ClientOrderId: &coID,
+	}, meta, decimal.RequireFromString("100.00"))
+	require.NoError(t, err)
+
+	// Price-only amend reuses cached ContractId, Size, and L2OrderHash
+	_, err = client.AmendOrder(context.Background(), &AmendOrderParams{
+		OrderId: "6006",
+		Price:   "101.00",
+	}, meta)
+	require.NoError(t, err)
+
+	// Size-only amend reuses updated cached Price "101.00"
+	_, err = client.AmendOrder(context.Background(), &AmendOrderParams{
+		OrderId: "6006",
+		Size:    "2.0",
+	}, meta)
+	require.NoError(t, err)
+
+	// Chase with only OrderId + BestPrice reuses cached ContractId, Side, and L2OrderHash
+	_, err = client.ChaseOrder(context.Background(), &ChaseOrderParams{
+		OrderId:   "6006",
+		BestPrice: "100.15",
+	}, meta)
+	require.NoError(t, err)
+
+	require.Len(t, gotBodies, 4)
+	assert.Equal(t, "101.00", gotBodies[1]["price"])
+	assert.Equal(t, "1.5", gotBodies[1]["size"])
+	assert.Equal(t, "101.00", gotBodies[2]["price"])
+	assert.Equal(t, "2.0", gotBodies[2]["size"])
+	assert.Equal(t, gotBodies[1]["l2OrderHash"], gotBodies[2]["l2OrderHash"])
+	assert.Equal(t, "105.1", gotBodies[3]["l2PriceBound"])
+	assert.Equal(t, gotBodies[1]["l2OrderHash"], gotBodies[3]["l2OrderHash"])
+
+	// Post-chase cached Price is cleared so stale price is not reused
+	cached, ok := client.GetCachedOrder("6006")
+	require.True(t, ok)
+	assert.Equal(t, "", cached.Price)
+	assert.Equal(t, "2.0", cached.Size)
+}

@@ -629,6 +629,176 @@ func (c *Client) CancelOrder(ctx context.Context, params *order.CancelOrderParam
 	return c.Order.CancelOrder(ctx, params)
 }
 
+func (c *Client) ensureOrderContext(
+	ctx context.Context,
+	orderID string,
+	needContract bool,
+	needSide bool,
+	needPrice bool,
+	needSize bool,
+) (order.CachedOrderState, error) {
+	cached, _ := c.Order.GetCachedOrder(orderID)
+	missing := func(st order.CachedOrderState) bool {
+		if needContract && st.ContractID == "" {
+			return true
+		}
+		if needSide && st.Side == "" {
+			return true
+		}
+		if st.OrderType == "" || st.OrderType == string(order.OrderTypeLimit) {
+			if needPrice && st.Price == "" {
+				return true
+			}
+			if needSize && st.Size == "" {
+				return true
+			}
+		}
+		return false
+	}
+
+	if missing(cached) {
+		if _, err := c.Order.GetOrdersByID(ctx, []string{strings.TrimSpace(orderID)}); err != nil {
+			return cached, fmt.Errorf("failed to look up order %s: %w", orderID, err)
+		}
+		cached, _ = c.Order.GetCachedOrder(orderID)
+	}
+	return cached, nil
+}
+
+func (c *Client) getBestQuotePrice(ctx context.Context, contractID, side string) (string, error) {
+	depthResp, err := c.Quote.GetOrderBookDepth(ctx, quote.GetOrderBookDepthParams{
+		ContractID: contractID,
+		Size:       15,
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to get order book depth: %w", err)
+	}
+	if depthResp == nil || len(depthResp.Data) == 0 {
+		return "", fmt.Errorf("order book depth is empty for contract %s", contractID)
+	}
+	book := depthResp.Data[0]
+	switch strings.ToUpper(strings.TrimSpace(side)) {
+	case order.OrderSideBuy:
+		if len(book.Bids) == 0 || book.Bids[0].Price == nil || strings.TrimSpace(*book.Bids[0].Price) == "" {
+			return "", fmt.Errorf("no best bid available for contract %s", contractID)
+		}
+		return strings.TrimSpace(*book.Bids[0].Price), nil
+	case order.OrderSideSell:
+		if len(book.Asks) == 0 || book.Asks[0].Price == nil || strings.TrimSpace(*book.Asks[0].Price) == "" {
+			return "", fmt.Errorf("no best ask available for contract %s", contractID)
+		}
+		return strings.TrimSpace(*book.Asks[0].Price), nil
+	default:
+		return "", fmt.Errorf("invalid order side: %s", side)
+	}
+}
+
+// AmendOrder amends an active order's price, size, or trigger parameters.
+//
+// Automatically loads cached exchange metadata, resolves omitted ContractId,
+// L2OrderHash, and (for resting LIMIT orders) unchanged Price or Size from the
+// local order cache — falling back to GetOrdersByID once on cache miss — signs
+// AmendOrderParams with the configured signer key, and submits the request.
+func (c *Client) AmendOrder(ctx context.Context, params *order.AmendOrderParams) (*order.ResultOrderAmendment, error) {
+	if params == nil {
+		return nil, fmt.Errorf("amend order params is nil")
+	}
+	if strings.TrimSpace(params.OrderId) == "" {
+		return nil, fmt.Errorf("orderId is required")
+	}
+
+	effective := *params
+	isConditional := strings.TrimSpace(effective.TriggerPrice) != "" || strings.TrimSpace(effective.TriggerPriceType) != ""
+	needContract := strings.TrimSpace(effective.ContractId) == ""
+	needPrice := !isConditional && strings.TrimSpace(effective.Price) == ""
+	needSize := !isConditional && strings.TrimSpace(effective.Size) == ""
+
+	if needContract || needPrice || needSize {
+		cached, err := c.ensureOrderContext(ctx, effective.OrderId, needContract, false, needPrice, needSize)
+		if err != nil {
+			return nil, err
+		}
+		if effective.ContractId == "" {
+			effective.ContractId = cached.ContractID
+		}
+		if !isConditional && cached.OrderType == string(order.OrderTypeLimit) {
+			if effective.Price == "" {
+				effective.Price = cached.Price
+			}
+			if effective.Size == "" {
+				effective.Size = cached.Size
+			}
+		}
+	}
+
+	metadataResp, err := c.GetMetaData(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get metadata: %w", err)
+	}
+	return c.Order.AmendOrder(ctx, &effective, metadataResp.Data)
+}
+
+// ChaseOrder chases an active limit order to the current same-side best quote.
+//
+// Only params.OrderId is strictly required: omitted ContractId, Side, and
+// L2OrderHash are auto-resolved from the local order cache (falling back to
+// GetOrdersByID on cache miss), and if both L2PriceBound and BestPrice are
+// empty the SDK fetches live top-of-book depth to compute a tick-aligned
+// protection bound automatically. For single-RTT execution, provide ContractId
+// together with L2PriceBound or Side + BestPrice.
+func (c *Client) ChaseOrder(ctx context.Context, params *order.ChaseOrderParams) (*order.ResultOrderAmendment, error) {
+	if params == nil {
+		return nil, fmt.Errorf("chase order params is nil")
+	}
+	if strings.TrimSpace(params.OrderId) == "" {
+		return nil, fmt.Errorf("orderId is required")
+	}
+
+	effective := *params
+	hasBound := strings.TrimSpace(effective.L2PriceBound) != ""
+	needContract := strings.TrimSpace(effective.ContractId) == ""
+	needSide := !hasBound && strings.TrimSpace(effective.Side) == ""
+
+	if needContract || needSide {
+		cached, err := c.ensureOrderContext(ctx, effective.OrderId, needContract, needSide, false, false)
+		if err != nil {
+			return nil, err
+		}
+		if effective.ContractId == "" {
+			effective.ContractId = cached.ContractID
+		}
+		if effective.Side == "" {
+			effective.Side = cached.Side
+		}
+	}
+
+	if !hasBound && strings.TrimSpace(effective.BestPrice) == "" {
+		if strings.TrimSpace(effective.ContractId) == "" {
+			return nil, fmt.Errorf("contractId is required")
+		}
+		if strings.TrimSpace(effective.Side) == "" {
+			return nil, fmt.Errorf("order side is required to auto-calculate l2PriceBound")
+		}
+		bestPrice, err := c.getBestQuotePrice(ctx, effective.ContractId, effective.Side)
+		if err != nil {
+			return nil, err
+		}
+		effective.BestPrice = bestPrice
+	}
+
+	metadataResp, err := c.GetMetaData(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get metadata: %w", err)
+	}
+	return c.Order.ChaseOrder(ctx, &effective, metadataResp.Data)
+}
+
+// GetOrderAmendmentByClientOrderId queries amend and chase records by their
+// clientRequestId values.
+func (c *Client) GetOrderAmendmentByClientOrderId(ctx context.Context, clientRequestIDs []string) (*order.ResultListOrderAmendment, error) {
+	return c.Order.GetOrderAmendmentByClientOrderId(ctx, clientRequestIDs)
+}
+
 // GetActiveOrders gets active orders with pagination and filters
 func (c *Client) GetActiveOrders(ctx context.Context, params *order.GetActiveOrderParams) (*order.ResultPageDataOrder, error) {
 	return c.Order.GetActiveOrders(ctx, params)
