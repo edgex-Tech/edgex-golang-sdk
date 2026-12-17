@@ -106,3 +106,31 @@ func SignTypedDataWithPrivateKey(privateKeyHex string, typedData TypedData) (str
 
 	return "0x" + hex.EncodeToString(signature), nil
 }
+
+// HashTypedData computes the EIP-712 digest as a 0x-prefixed hex string.
+func HashTypedData(typedData TypedData) (string, error) {
+	digest, _, err := apitypes.TypedDataAndHash(typedData)
+	if err != nil {
+		return "", fmt.Errorf("failed to hash typed data: %w", err)
+	}
+	return "0x" + hex.EncodeToString(digest), nil
+}
+
+// Keccak256Hex computes the Keccak-256 hash of data as a 0x-prefixed 32-byte hex string.
+func Keccak256Hex(data []byte) string {
+	return crypto.Keccak256Hash(data).Hex()
+}
+
+// NormalizeBytes32Hex validates a 32-byte hex string and returns it lowercase with a 0x prefix.
+func NormalizeBytes32Hex(hexValue string) (string, error) {
+	cleaned := strings.TrimSpace(hexValue)
+	cleaned = strings.TrimPrefix(strings.TrimPrefix(cleaned, "0x"), "0X")
+	if len(cleaned) != 64 {
+		return "", fmt.Errorf("bytes32 value must be 64 hex characters")
+	}
+	raw, err := hex.DecodeString(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("invalid bytes32 hex value: %w", err)
+	}
+	return "0x" + hex.EncodeToString(raw), nil
+}

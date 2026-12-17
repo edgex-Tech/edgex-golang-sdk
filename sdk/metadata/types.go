@@ -68,6 +68,7 @@ type Global struct {
 	PerpVaultAddress             string `json:"perpVaultAddress"`
 	SpotVaultAddress             string `json:"spotVaultAddress"`
 	MaintenanceReason            string `json:"maintenanceReason"`
+	ChasePriceBoundRatio         string `json:"chasePriceBoundRatio"`
 }
 
 // Coin represents coin metadata

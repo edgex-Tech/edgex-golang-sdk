@@ -146,9 +146,9 @@ Current code-based counts:
 | Area | Count |
 | --- | ---: |
 | Public HTTP | 9 |
-| Private HTTP | 30 |
+| Private HTTP | 33 |
 | WebSocket Paths | 2 |
-| Total HTTP | 39 |
+| Total HTTP | 42 |
 
 Module breakdown:
 
@@ -159,7 +159,7 @@ Module breakdown:
 | Funding | 2 | Accessed via `client.Funding` |
 | Account | 15 | Includes `GetPositionOrders`, `UpdateLeverageSetting`, `SetMarginMode` |
 | UnifiedAsset | 4 | Unified withdraw, deposit-data, and asset-flow helpers |
-| Order | 7 | Root client exposes 7 order operations |
+| Order | 10 | Includes `AmendOrder`, `ChaseOrder`, `GetOrderAmendmentByClientOrderId` |
 | Transfer | 4 | Includes `CreateTransferOut` |
 | WebSocket | 2 | Still `/api/v1/.../ws` |
 
@@ -169,9 +169,66 @@ This README keeps the stable summary. Fast-changing details are better maintaine
 
 For current examples, prefer:
 
+- `example/amend_chase/main.go`
 - `test/order/`
 - `test/integration/`
 - `test/ws/`
+
+### Amend and Chase Orders
+
+Active orders can be amended in place (`AmendOrder`) or chased to the current same-side best quote (`ChaseOrder`) with minimal boilerplate. The SDK automatically signs EIP-712 `AmendOrderParams`, caches each order's `ContractId`, `Side`, `Price`, `Size`, and `OrderHash` locally (falling back to `GetOrdersByID` on cache miss), and fetches live top-of-book depth to compute a tick-aligned `L2PriceBound` when omitted.
+
+```go
+// 1. Place a resting limit order
+orderResp, err := client.CreateOrder(ctx, &order.CreateOrderParams{
+	ContractId: "10000002", // ETHUSDT
+	Side:       order.OrderSideBuy,
+	Type:       order.OrderTypeLimit,
+	Price:      "2000.00",
+	Size:       "0.10",
+})
+if err != nil {
+	log.Fatal(err)
+}
+orderID := *orderResp.Data.OrderId
+
+// 2. Price-only amend (auto-reuses cached ContractId, Size, and L2OrderHash)
+amendPriceResp, err := client.AmendOrder(ctx, &order.AmendOrderParams{
+	OrderId: orderID,
+	Price:   "2010.00",
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+// 3. Size-only amend (auto-reuses the updated cached Price "2010.00")
+amendSizeResp, err := client.AmendOrder(ctx, &order.AmendOrderParams{
+	OrderId: orderID,
+	Size:    "0.15",
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+// 4. One-line chase to the current best bid (for single-RTT execution, also pass ContractId + L2PriceBound or Side + BestPrice)
+chaseResp, err := client.ChaseOrder(ctx, &order.ChaseOrderParams{
+	OrderId: orderID,
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+// 5. Query amendment records using the returned clientRequestId values
+amendments, err := client.GetOrderAmendmentByClientOrderId(ctx, []string{
+	*amendPriceResp.Data.ClientRequestId,
+	*amendSizeResp.Data.ClientRequestId,
+	*chaseResp.Data.ClientRequestId,
+})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Printf("Amendment records: %+v\n", amendments.Data)
+```
 
 Minimal WebSocket example:
 
