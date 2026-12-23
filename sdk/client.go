@@ -641,7 +641,11 @@ func (c *Client) GetMaxOrderSizeWithParams(ctx context.Context, params *order.Ge
 	return c.Order.GetMaxOrderSizeWithParams(ctx, params)
 }
 
-// CancelOrder cancels a specific order
+// CancelOrder cancels a single order (by OrderId or ClientId) or batch-cancels active orders via
+// cancelAllOrder (by ContractId and/or FilterPositionSideList).
+//
+// Warning: Passing FilterPositionSideList without ContractId cancels open orders matching those
+// positionSide values across ALL contracts in the account.
 func (c *Client) CancelOrder(ctx context.Context, params *order.CancelOrderParams) (interface{}, error) {
 	return c.Order.CancelOrder(ctx, params)
 }

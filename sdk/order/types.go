@@ -280,12 +280,16 @@ type CreateOrderParams struct {
 	ExtraDataJson string `json:"extraDataJson,omitempty"` // Extra data in JSON format
 }
 
-// CancelOrderParams represents parameters for canceling orders
+// CancelOrderParams represents parameters for canceling orders.
+//
+// Warning: When OrderId and ClientId are empty, CancelOrder invokes cancelAllOrder. Passing
+// FilterPositionSideList without ContractId cancels matching orders across ALL contracts in the
+// account; set ContractId to restrict cancellation to one contract.
 type CancelOrderParams struct {
 	OrderId                string   // Order ID to cancel
 	ClientId               string   // Client order ID to cancel
-	ContractId             string   // Contract ID for canceling all orders
-	FilterPositionSideList []string // Filter by position sides for cancelAllOrder (BOTH, LONG, SHORT)
+	ContractId             string   // Contract ID for canceling all orders on a single contract
+	FilterPositionSideList []string // Filter by position sides for cancelAllOrder (BOTH, LONG, SHORT); spans all contracts if ContractId is empty
 }
 
 // GetMaxOrderSizeParams represents parameters for GetMaxOrderSizeWithParams.

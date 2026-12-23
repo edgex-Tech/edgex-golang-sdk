@@ -392,7 +392,12 @@ func joinOptionalBoolFilter(value *bool) string {
 	return strconv.FormatBool(*value)
 }
 
-// CancelOrder cancels a specific order
+// CancelOrder cancels a single order (by OrderId or ClientId) or batch-cancels active orders via
+// POST /api/v2/private/order/cancelAllOrder (by ContractId and/or FilterPositionSideList).
+//
+// Warning: Passing FilterPositionSideList without ContractId cancels open orders matching those
+// positionSide values across ALL contracts in the account. Set ContractId alongside
+// FilterPositionSideList to scope cancellation to a single contract.
 func (c *Client) CancelOrder(ctx context.Context, params *CancelOrderParams) (interface{}, error) {
 	if params == nil {
 		return nil, fmt.Errorf("params is nil")

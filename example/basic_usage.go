@@ -97,6 +97,13 @@ func main() {
 	}
 	printJSON("Account Positions:", positions)
 
+	// Get current position mode (ONE_WAY or HEDGE)
+	positionMode, err := client.GetPositionMode(ctx)
+	if err != nil {
+		log.Fatalf("Failed to get position mode: %v", err)
+	}
+	printJSON("Position Mode:", positionMode)
+
 	// Get 24-hour market data for BNBUSDT (contract ID: 10000004)
 	quoteData, err := client.Get24HourQuote(ctx, "10000004")
 	if err != nil {

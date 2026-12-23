@@ -5,6 +5,44 @@ All notable changes to the EdgeX Golang SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-23
+
+### Added ✨
+
+#### Hedge Mode (`ONE_WAY` / `HEDGE`) Support
+- 🔀 **Position Mode, Position Side & Fill Type Constants**
+  - `account.PositionModeOneWay` (`"ONE_WAY"`), `account.PositionModeHedge` (`"HEDGE"`)
+  - `account.PositionSideBoth` / `order.PositionSideBoth` (`"BOTH"`), `PositionSideLong` (`"LONG"`), `PositionSideShort` (`"SHORT"`)
+  - `account.FillTypeNormal` / `order.FillTypeNormal` (`"NORMAL"`), `FillTypeLiquidateHedge` (`"LIQUIDATE_HEDGE"`)
+- 👤 **Account Position Mode & Filtered Queries (`sdk/account`)**
+  - `GetPositionMode` (`GET /api/v2/private/account/getPositionMode`)
+  - `SetPositionMode` (`POST /api/v2/private/account/setPositionMode`, HMAC-authenticated, no L2 EIP-712 signature required)
+  - `FilterPositionSideList` support on `GetPositionTransactionPage`, `GetCollateralTransactionPage`, `GetPositionTermPage`, and `GetPositionByContractID` / `GetPositionByContractIDWithParams`
+  - Response fields: `Account.PositionMode`, `Position.PositionSide`, `PositionAsset.PositionSide`, `PositionTerm.PositionSide`, `PositionTerm.LastCloseFillType`, `PositionTransaction.PositionSide`, `PositionTransaction.FillType`, `PositionTransaction.TermCount`, `PositionTransaction.ReverseOpenTermCount`, `CollateralTransaction.PositionSide`, and `GetAccountDeleverageLight` (`PositionContractIDToLightNumberMap` + `PositionLightList`)
+- 📈 **Hedge Order Creation, Batch Cancel & Query Filters (`sdk/order`)**
+  - Optional `CreateOrderParams.PositionSide` (`"LONG"`, `"SHORT"`, or `"BOTH"`; omitted when empty; L2 EIP-712 order signature payload is unchanged)
+  - `CancelOrderParams.FilterPositionSideList` for `POST /api/v2/private/order/cancelAllOrder` (can be combined with `ContractId` or passed alone to cancel a side across all contracts)
+  - Optional `positionSide` parameter on `GetMaxOrderSize` / `GetMaxOrderSizeWithParams`
+  - `FilterPositionSideList` on `GetActiveOrders`, `GetHistoryOrderPage`, and `GetOrderFillTransactions`
+  - Response fields: `Order.PositionSide`, `Order.FillType`, and `OrderFillTransaction.PositionSide`
+
+### Changed 🔄
+
+- **Variadic Option Expansion (Source-Compatible for Direct Calls)**:
+  - `Client.GetPositionByContractID` and `account.Client.GetPositionByContractID` expanded from `(ctx, contractIDs)` to `(ctx, contractIDs, filterPositionSideList ...string)` (plus explicit `GetPositionByContractIDWithParams`).
+  - `Client.GetMaxOrderSize` and `order.Client.GetMaxOrderSize` expanded from `(ctx, contractID, price)` to `(ctx, contractID, price, positionSide ...string)` (plus explicit `GetMaxOrderSizeWithParams`).
+  - Direct call sites compile without changes; callers taking method values or implementing mock interfaces against the exact old signature should update their function signature or use the `*WithParams` methods.
+- **HMAC Slice Canonicalization (`sdk/client.go`)**:
+  - Added generic `reflect.Slice` canonicalization fallback (excluding `[]byte`) matching gateway `canonical_value` so typed string-slice filters (`[]PositionSide`, etc.) sign identically to `[]string`.
+
+### Fixed 🐛
+
+- 📡 **Private WebSocket `trade-event` Unmarshaling & Group Dispatch (`sdk/ws`)**:
+  - Fixed `TradeEvent.Content.AccountID` (and `Version` / `Time`) JSON unmarshaling to accept string-encoded IDs emitted by `edgex-websocket-gateway` (e.g. `"accountId": "830130555247919588"`) as well as JSON numbers, while keeping `AccountID` typed as `int64`.
+  - Skip empty JSON array groups (`[]`) in `trade-event` group dispatch so handlers such as `OnPrivateMessage("order", ...)` and `OnPrivateMessage("positionTermList", ...)` only fire when that group carries records, and dispatch `content.event` names (e.g. `"POSITION_MODE_UPDATE"`, `"ORDER_UPDATE"`).
+
+---
+
 ## [2.0.0] - 2026-03-10
 
 ### Major Changes 🚀
