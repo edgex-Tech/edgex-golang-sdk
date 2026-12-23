@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -252,6 +254,80 @@ type TradeEvent struct {
 	} `json:"content"`
 }
 
+// UnmarshalJSON accepts accountId, version, and time encoded as either JSON strings
+// (as emitted by edgex-websocket-gateway, e.g. "accountId": "830130555247919588")
+// or JSON numbers, preserving the int64 struct fields for existing callers.
+func (t *TradeEvent) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Type    string `json:"type"`
+		Content struct {
+			Event     string                     `json:"event"`
+			Version   json.RawMessage            `json:"version"`
+			Time      json.RawMessage            `json:"time"`
+			AccountID json.RawMessage            `json:"accountId"`
+			Data      map[string]json.RawMessage `json:"data"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	version, err := parseFlexInt64(wire.Content.Version)
+	if err != nil {
+		return fmt.Errorf("invalid trade-event version: %w", err)
+	}
+	eventTime, err := parseFlexInt64(wire.Content.Time)
+	if err != nil {
+		return fmt.Errorf("invalid trade-event time: %w", err)
+	}
+	accountID, err := parseFlexInt64(wire.Content.AccountID)
+	if err != nil {
+		return fmt.Errorf("invalid trade-event accountId: %w", err)
+	}
+	t.Type = wire.Type
+	t.Content.Event = wire.Content.Event
+	t.Content.Version = version
+	t.Content.Time = eventTime
+	t.Content.AccountID = accountID
+	t.Content.Data = wire.Content.Data
+	return nil
+}
+
+func parseFlexInt64(raw json.RawMessage) (int64, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return 0, err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, nil
+		}
+		return strconv.ParseInt(s, 10, 64)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var num json.Number
+	if err := dec.Decode(&num); err != nil {
+		return 0, err
+	}
+	return num.Int64()
+}
+
+func isEmptyJSONGroup(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	if trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']' {
+		return len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0
+	}
+	return false
+}
+
 // handleMessages processes incoming WebSocket messages
 func (c *Client) handleMessages() {
 	for {
@@ -275,59 +351,73 @@ func (c *Client) handleMessages() {
 				return
 			}
 
-			// Call message hooks
-			for _, hook := range c.onMessageHooks {
-				hook(message)
-			}
+			c.dispatchMessage(message)
+		}
+	}
+}
 
-			var msg Message
-			if err := json.Unmarshal(message, &msg); err != nil {
-				continue
-			}
+func (c *Client) dispatchMessage(message []byte) {
+	// Call message hooks
+	for _, hook := range c.onMessageHooks {
+		hook(message)
+	}
 
-			// Handle ping messages
-			if msg.Type == "ping" {
-				c.handlePong(msg.Time)
-				continue
-			}
+	var msg Message
+	if err := json.Unmarshal(message, &msg); err != nil {
+		return
+	}
 
-			// Handle quote events
-			if msg.Type == "quote-event" {
-				var quoteEvent QuoteEvent
-				if err := json.Unmarshal(message, &quoteEvent); err != nil {
-					continue
-				}
+	// Handle ping messages
+	if msg.Type == "ping" {
+		c.handlePong(msg.Time)
+		return
+	}
 
-				// Extract channel type from channel string (e.g., "ticker" from "ticker.10000001")
-				channelType := strings.Split(quoteEvent.Channel, ".")[0]
-				if handler, ok := c.handlers[channelType]; ok {
+	// Handle quote events
+	if msg.Type == "quote-event" {
+		var quoteEvent QuoteEvent
+		if err := json.Unmarshal(message, &quoteEvent); err != nil {
+			return
+		}
+
+		// Extract channel type from channel string (e.g., "ticker" from "ticker.10000001")
+		channelType := strings.Split(quoteEvent.Channel, ".")[0]
+		if handler, ok := c.handlers[channelType]; ok {
+			handler(message)
+		}
+		return
+	}
+
+	if msg.Type == "trade-event" {
+		if handler, ok := c.handlers[msg.Type]; ok {
+			handler(message)
+		}
+
+		var tradeEvent TradeEvent
+		if err := json.Unmarshal(message, &tradeEvent); err != nil {
+			return
+		}
+		if eventName := tradeEvent.Content.Event; eventName != "" && eventName != msg.Type {
+			if _, collidesWithGroup := tradeEvent.Content.Data[eventName]; !collidesWithGroup {
+				if handler, ok := c.handlers[eventName]; ok {
 					handler(message)
 				}
+			}
+		}
+		for group, raw := range tradeEvent.Content.Data {
+			if isEmptyJSONGroup(raw) {
 				continue
 			}
-
-			if msg.Type == "trade-event" {
-				if handler, ok := c.handlers[msg.Type]; ok {
-					handler(message)
-				}
-
-				var tradeEvent TradeEvent
-				if err := json.Unmarshal(message, &tradeEvent); err != nil {
-					continue
-				}
-				for group := range tradeEvent.Content.Data {
-					if handler, ok := c.handlers[group]; ok {
-						handler(message)
-					}
-				}
-				continue
-			}
-
-			// Call registered handlers for other message types
-			if handler, ok := c.handlers[msg.Type]; ok {
+			if handler, ok := c.handlers[group]; ok {
 				handler(message)
 			}
 		}
+		return
+	}
+
+	// Call registered handlers for other message types
+	if handler, ok := c.handlers[msg.Type]; ok {
+		handler(message)
 	}
 }
 

@@ -22,7 +22,7 @@ The `main` branch contains the current EdgeX V2 SDK. The legacy V1 SDK has moved
 ## 📦 Installation
 
 ```bash
-go get github.com/edgex-Tech/edgex-golang-sdk/v2@v2.0.0
+go get github.com/edgex-Tech/edgex-golang-sdk/v2@v2.1.0
 ```
 
 **Requirements:** Go 1.22 or higher
@@ -146,9 +146,9 @@ Current code-based counts:
 | Area | Count |
 | --- | ---: |
 | Public HTTP | 9 |
-| Private HTTP | 30 |
+| Private HTTP | 32 |
 | WebSocket Paths | 2 |
-| Total HTTP | 39 |
+| Total HTTP | 41 |
 
 Module breakdown:
 
@@ -157,13 +157,118 @@ Module breakdown:
 | Metadata | 2 | `GetServerTime`, `GetMetaData` |
 | Quote | 5 | Includes `GetMultiContractKLine` |
 | Funding | 2 | Accessed via `client.Funding` |
-| Account | 15 | Includes `GetPositionOrders`, `UpdateLeverageSetting`, `SetMarginMode` |
+| Account | 17 | Includes `GetPositionMode`, `SetPositionMode`, `UpdateLeverageSetting`, `SetMarginMode` |
 | UnifiedAsset | 4 | Unified withdraw, deposit-data, and asset-flow helpers |
-| Order | 7 | Root client exposes 7 order operations |
+| Order | 7 | Root client exposes 7 order operations (with Hedge `PositionSide` support) |
 | Transfer | 4 | Includes `CreateTransferOut` |
 | WebSocket | 2 | Still `/api/v1/.../ws` |
 
 This README keeps the stable summary. Fast-changing details are better maintained in your local workspace knowledge base or in dedicated customer docs.
+
+## 🔀 Hedge Mode (`ONE_WAY` / `HEDGE`)
+
+EdgeX V2 accounts default to **One-Way Mode** (`account.PositionModeOneWay`, `positionSide = "BOTH"`). Standard perpetual accounts and subaccounts can switch to **Hedge Mode** (`account.PositionModeHedge`) to hold independent `LONG` and `SHORT` positions simultaneously on the same contract.
+
+### Key Semantics
+
+- **Account-level switch (`SetPositionMode`)**: Uses HMAC authentication only (no L2 EIP-712 signature). The account must have zero open positions, zero isolated margin residue, zero active orders (including conditional/TP-SL orders), and zero running strategies across all contracts before switching in either direction.
+- **Order `Side` + `PositionSide` matrix** (`PositionSide` is required when the account is in `HEDGE` mode; L2 EIP-712 signing is unchanged):
+  - **Open Long**: `Side: order.OrderSideBuy`, `PositionSide: order.PositionSideLong`
+  - **Close Long**: `Side: order.OrderSideSell`, `PositionSide: order.PositionSideLong`, `ReduceOnly: true`
+  - **Open Short**: `Side: order.OrderSideSell`, `PositionSide: order.PositionSideShort`
+  - **Close Short**: `Side: order.OrderSideBuy`, `PositionSide: order.PositionSideShort`, `ReduceOnly: true`
+- **Per-row `ReduceOnly`**: In Hedge Mode, `ReduceOnly` is evaluated strictly against the targeted `LONG` or `SHORT` row and never flips into the opposite direction.
+- **Position sizes & net position**: `LONG` position rows report positive `OpenSize` (e.g. `"0.05"`), while `SHORT` position rows continue to report **negative** `OpenSize` (e.g. `"-0.02"`). Net contract exposure is `LONG.OpenSize + SHORT.OpenSize`.
+
+> **Warning (`CancelOrder` / `cancelAllOrder` across all contracts):** Passing `FilterPositionSideList` in `order.CancelOrderParams` **without** `ContractId` cancels active orders matching those `positionSide` values across **ALL contracts** in the account. Always pass `ContractId` together with `FilterPositionSideList` when you only want to cancel one side on a single contract.
+
+### Hedge Mode Example
+
+```go
+// 1. Query and switch position mode (account must be flat with no open orders/strategies)
+modeResp, err := client.GetPositionMode(ctx)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Printf("Current mode: %s\n", modeResp.Data.PositionMode)
+
+if _, err := client.SetPositionMode(ctx, &account.SetPositionModeParams{
+	PositionMode: account.PositionModeHedge,
+}); err != nil {
+	log.Fatal(err)
+}
+
+// 2. Open LONG (BUY + LONG) and Open SHORT (SELL + SHORT) on the same contract
+openLong, err := client.CreateOrder(ctx, &order.CreateOrderParams{
+	ContractId:   "10000001",
+	Side:         order.OrderSideBuy,
+	PositionSide: order.PositionSideLong,
+	Type:         order.OrderTypeLimit,
+	TimeInForce:  string(order.TimeInForce_GOOD_TIL_CANCEL),
+	Price:        "50000.0",
+	Size:         "0.01",
+})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Printf("Open LONG order: %v\n", openLong.Data.OrderId)
+
+openShort, err := client.CreateOrder(ctx, &order.CreateOrderParams{
+	ContractId:   "10000001",
+	Side:         order.OrderSideSell,
+	PositionSide: order.PositionSideShort,
+	Type:         order.OrderTypeLimit,
+	TimeInForce:  string(order.TimeInForce_GOOD_TIL_CANCEL),
+	Price:        "120000.0",
+	Size:         "0.01",
+})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Printf("Open SHORT order: %v\n", openShort.Data.OrderId)
+
+// 3. Close LONG (SELL + LONG + ReduceOnly) / Close SHORT (BUY + SHORT + ReduceOnly)
+_, _ = client.CreateOrder(ctx, &order.CreateOrderParams{
+	ContractId:   "10000001",
+	Side:         order.OrderSideSell,
+	PositionSide: order.PositionSideLong,
+	ReduceOnly:   true,
+	Type:         order.OrderTypeMarket,
+	Price:        "0",
+	Size:         "0.01",
+})
+
+// 4. Query SHORT position row (SHORT OpenSize is negative; net = LONG + SHORT)
+shortPos, err := client.GetPositionByContractID(ctx, []string{"10000001"}, account.PositionSideShort)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Printf("SHORT rows: %+v\n", shortPos.Data)
+
+// 5. Cancel all SHORT orders on contract 10000001 only
+// WARNING: Omitting ContractId cancels SHORT orders across ALL contracts!
+_, err = client.CancelOrder(ctx, &order.CancelOrderParams{
+	ContractId:             "10000001",
+	FilterPositionSideList: []string{order.PositionSideShort},
+})
+if err != nil {
+	log.Fatal(err)
+}
+```
+
+### Private WebSocket Events in Hedge Mode
+
+Private `trade-event` pushes support handlers registered by event name (such as `"POSITION_MODE_UPDATE"` and `"ORDER_UPDATE"`) as well as non-empty data group keys (`"account"`, `"order"`, `"position"`, `"positionTermList"`). Cross-margin auto-hedge liquidation records carry `fillType` / `lastCloseFillType` = `"LIQUIDATE_HEDGE"` (`order.FillTypeLiquidateHedge`).
+
+```go
+_ = wsManager.OnPrivateMessage("POSITION_MODE_UPDATE", func(message []byte) {
+	fmt.Printf("position mode switched: %s\n", string(message))
+})
+
+_ = wsManager.OnPrivateMessage("positionTermList", func(message []byte) {
+	fmt.Printf("closed position term update: %s\n", string(message))
+})
+```
 
 ## 💡 Usage Examples
 

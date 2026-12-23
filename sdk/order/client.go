@@ -311,6 +311,9 @@ func (c *Client) createOrderV2(ctx context.Context, params *CreateOrderParams, m
 		"l2LimitFee":    limitFee.String(),
 		"reduceOnly":    params.ReduceOnly,
 	}
+	if params.PositionSide != "" {
+		body["positionSide"] = params.PositionSide
+	}
 
 	// Add conditional order fields (for STOP_LIMIT, STOP_MARKET, TAKE_PROFIT_LIMIT, TAKE_PROFIT_MARKET)
 	if params.TriggerPrice != "" {
@@ -389,8 +392,17 @@ func joinOptionalBoolFilter(value *bool) string {
 	return strconv.FormatBool(*value)
 }
 
-// CancelOrder cancels a specific order
+// CancelOrder cancels a single order (by OrderId or ClientId) or batch-cancels active orders via
+// POST /api/v2/private/order/cancelAllOrder (by ContractId and/or FilterPositionSideList).
+//
+// Warning: Passing FilterPositionSideList without ContractId cancels open orders matching those
+// positionSide values across ALL contracts in the account. Set ContractId alongside
+// FilterPositionSideList to scope cancellation to a single contract.
 func (c *Client) CancelOrder(ctx context.Context, params *CancelOrderParams) (interface{}, error) {
+	if params == nil {
+		return nil, fmt.Errorf("params is nil")
+	}
+
 	var url string
 	accountID := strconv.FormatInt(c.c.GetAccountID(), 10)
 
@@ -408,14 +420,21 @@ func (c *Client) CancelOrder(ctx context.Context, params *CancelOrderParams) (in
 			"accountId":         accountID,
 			"clientOrderIdList": []string{params.ClientId},
 		}
-	} else if params.ContractId != "" {
+	} else if params.ContractId != "" || len(params.FilterPositionSideList) > 0 {
 		url = fmt.Sprintf("%s/api/v2/private/order/cancelAllOrder", c.c.GetBaseURL())
 		body = map[string]interface{}{
-			"accountId":            accountID,
-			"filterContractIdList": []string{params.ContractId},
+			"accountId": accountID,
+		}
+		if params.ContractId != "" {
+			body["filterContractIdList"] = []string{params.ContractId}
+		}
+		if len(params.FilterPositionSideList) > 0 {
+			sides := make([]string, len(params.FilterPositionSideList))
+			copy(sides, params.FilterPositionSideList)
+			body["filterPositionSideList"] = sides
 		}
 	} else {
-		return nil, fmt.Errorf("must provide either OrderId, ClientId, or ContractId")
+		return nil, fmt.Errorf("must provide either OrderId, ClientId, ContractId, or FilterPositionSideList")
 	}
 
 	resp, err := c.c.HttpRequest(url, "POST", body, nil)
@@ -481,6 +500,9 @@ func (c *Client) GetActiveOrders(ctx context.Context, params *GetActiveOrderPara
 	}
 	if params.FilterEndCreatedTimeExclusive > 0 {
 		queryParams["filterEndCreatedTimeExclusive"] = strconv.FormatUint(params.FilterEndCreatedTimeExclusive, 10)
+	}
+	if len(params.FilterPositionSideList) > 0 {
+		queryParams["filterPositionSideList"] = strings.Join(params.FilterPositionSideList, ",")
 	}
 
 	resp, err := c.c.HttpRequest(url, "GET", nil, queryParams)
@@ -548,6 +570,9 @@ func (c *Client) GetHistoryOrderPage(ctx context.Context, params *GetHistoryOrde
 		if params.FilterEndCreatedTimeExclusive > 0 {
 			queryParams["filterEndCreatedTimeExclusive"] = strconv.FormatUint(params.FilterEndCreatedTimeExclusive, 10)
 		}
+		if len(params.FilterPositionSideList) > 0 {
+			queryParams["filterPositionSideList"] = strings.Join(params.FilterPositionSideList, ",")
+		}
 	}
 
 	resp, err := c.c.HttpRequest(url, "GET", nil, queryParams)
@@ -610,6 +635,9 @@ func (c *Client) GetOrderFillTransactions(ctx context.Context, params *OrderFill
 	}
 	if params.FilterEndCreatedTimeExclusive > 0 {
 		queryParams["filterEndCreatedTimeExclusive"] = strconv.FormatUint(params.FilterEndCreatedTimeExclusive, 10)
+	}
+	if len(params.FilterPositionSideList) > 0 {
+		queryParams["filterPositionSideList"] = strings.Join(params.FilterPositionSideList, ",")
 	}
 
 	resp, err := c.c.HttpRequest(url, "GET", nil, queryParams)
@@ -705,13 +733,32 @@ func (c *Client) GetOrdersByClientOrderID(ctx context.Context, clientOrderIDs []
 	return &result, nil
 }
 
-// GetMaxOrderSize gets the maximum order size for a given contract and price
-func (c *Client) GetMaxOrderSize(ctx context.Context, contractID string, price decimal.Decimal) (*ResultGetMaxCreateOrderSize, error) {
+// GetMaxOrderSize gets the maximum order size for a given contract and price, optionally for a hedge positionSide.
+func (c *Client) GetMaxOrderSize(ctx context.Context, contractID string, price decimal.Decimal, positionSide ...string) (*ResultGetMaxCreateOrderSize, error) {
+	params := &GetMaxOrderSizeParams{
+		ContractId: contractID,
+		Price:      price,
+	}
+	if len(positionSide) > 0 {
+		params.PositionSide = positionSide[0]
+	}
+	return c.GetMaxOrderSizeWithParams(ctx, params)
+}
+
+// GetMaxOrderSizeWithParams gets the maximum order size using explicit request parameters.
+func (c *Client) GetMaxOrderSizeWithParams(ctx context.Context, params *GetMaxOrderSizeParams) (*ResultGetMaxCreateOrderSize, error) {
+	if params == nil {
+		return nil, fmt.Errorf("params is nil")
+	}
+
 	url := fmt.Sprintf("%s/api/v2/private/order/getMaxCreateOrderSize", c.c.GetBaseURL())
 	queryParams := map[string]interface{}{
 		"accountId":  strconv.FormatInt(c.c.GetAccountID(), 10),
-		"contractId": contractID,
-		"price":      price.String(),
+		"contractId": params.ContractId,
+		"price":      params.Price.String(),
+	}
+	if params.PositionSide != "" {
+		queryParams["positionSide"] = params.PositionSide
 	}
 
 	resp, err := c.c.HttpRequest(url, "POST", queryParams, nil)

@@ -33,6 +33,7 @@ func TestTradeEventDispatchesByDataGroup(t *testing.T) {
 
 	var accountCalls atomic.Int32
 	var orderCalls atomic.Int32
+	var positionTermCalls atomic.Int32
 	var eventCalls atomic.Int32
 
 	client.OnMessage("account", func(message []byte) {
@@ -40,6 +41,9 @@ func TestTradeEventDispatchesByDataGroup(t *testing.T) {
 	})
 	client.OnMessage("order", func(message []byte) {
 		orderCalls.Add(1)
+	})
+	client.OnMessage("positionTermList", func(message []byte) {
+		positionTermCalls.Add(1)
 	})
 	client.OnMessage("trade-event", func(message []byte) {
 		eventCalls.Add(1)
@@ -53,31 +57,14 @@ func TestTradeEventDispatchesByDataGroup(t *testing.T) {
 			"time":1773832863190,
 			"accountId":0,
 			"data":{
-				"account":[{"id":"1"}],
-				"order":[{"orderId":"2"}]
+				"account":[{"id":"1","positionMode":"HEDGE"}],
+				"order":[{"orderId":"2","positionSide":"LONG","fillType":"NORMAL"}],
+				"positionTermList":[{"termCount":4,"positionSide":"SHORT","lastCloseFillType":"LIQUIDATE_HEDGE"}]
 			}
 		}
 	}`)
 
-	var msg Message
-	if err := json.Unmarshal(message, &msg); err != nil {
-		t.Fatalf("failed to unmarshal message: %v", err)
-	}
-
-	if msg.Type == "trade-event" {
-		if handler, ok := client.handlers[msg.Type]; ok {
-			handler(message)
-		}
-		var tradeEvent TradeEvent
-		if err := json.Unmarshal(message, &tradeEvent); err != nil {
-			t.Fatalf("failed to unmarshal trade-event: %v", err)
-		}
-		for group := range tradeEvent.Content.Data {
-			if handler, ok := client.handlers[group]; ok {
-				handler(message)
-			}
-		}
-	}
+	client.dispatchMessage(message)
 
 	if eventCalls.Load() != 1 {
 		t.Fatalf("expected trade-event handler to be called once, got %d", eventCalls.Load())
@@ -87,5 +74,101 @@ func TestTradeEventDispatchesByDataGroup(t *testing.T) {
 	}
 	if orderCalls.Load() != 1 {
 		t.Fatalf("expected order handler to be called once, got %d", orderCalls.Load())
+	}
+	if positionTermCalls.Load() != 1 {
+		t.Fatalf("expected positionTermList handler to be called once, got %d", positionTermCalls.Load())
+	}
+}
+
+func TestTradeEventRealGatewayStringAccountIDAndEmptyGroups(t *testing.T) {
+	client := NewClient("wss://quote.example.com/api/v1/private/ws", true, 830130555247919588, "", "", "")
+
+	var tradeEventCalls atomic.Int32
+	var modeEventCalls atomic.Int32
+	var orderCalls atomic.Int32
+	var positionCalls atomic.Int32
+	var positionTermCalls atomic.Int32
+	var emptyCollateralCalls atomic.Int32
+
+	client.OnMessage("trade-event", func(message []byte) {
+		tradeEventCalls.Add(1)
+	})
+	client.OnMessage("POSITION_MODE_UPDATE", func(message []byte) {
+		modeEventCalls.Add(1)
+	})
+	client.OnMessage("order", func(message []byte) {
+		orderCalls.Add(1)
+	})
+	client.OnMessage("position", func(message []byte) {
+		positionCalls.Add(1)
+	})
+	client.OnMessage("positionTermList", func(message []byte) {
+		positionTermCalls.Add(1)
+	})
+	client.OnMessage("collateral", func(message []byte) {
+		emptyCollateralCalls.Add(1)
+	})
+
+	// Real edgex-websocket-gateway payload shape: accountId is a JSON string and unused data groups are empty arrays.
+	realPayload := []byte(`{
+		"type":"trade-event",
+		"content":{
+			"event":"POSITION_MODE_UPDATE",
+			"version":42,
+			"time":1773832863190,
+			"accountId":"830130555247919588",
+			"positionSource":"NORMAL",
+			"data":{
+				"account":[{"id":"830130555247919588","positionMode":"HEDGE"}],
+				"collateral":[],
+				"collateralTransaction":[],
+				"position":[{"accountId":"830130555247919588","contractId":"10000001","positionSide":"SHORT","openSize":"-0.01"}],
+				"positionTransaction":[],
+				"deposit":[],
+				"withdraw":[],
+				"transferIn":[],
+				"transferOut":[],
+				"order":[{"id":"9001","contractId":"10000001","positionSide":"LONG","fillType":"NORMAL"}],
+				"orderFillTransaction":[],
+				"bonusBalanceChangeEvent":[],
+				"forceWithdrawList":[],
+				"forceTradeList":[],
+				"oraclePriceList":[],
+				"positionTermList":[{"accountId":"830130555247919588","contractId":"10000001","positionSide":"SHORT","termCount":2,"lastCloseFillType":"LIQUIDATE_HEDGE"}],
+				"strategy":[]
+			}
+		}
+	}`)
+
+	var parsed TradeEvent
+	if err := json.Unmarshal(realPayload, &parsed); err != nil {
+		t.Fatalf("failed to unmarshal real gateway trade-event with string accountId: %v", err)
+	}
+	if parsed.Content.AccountID != 830130555247919588 {
+		t.Fatalf("unexpected parsed AccountID: got %d, want 830130555247919588", parsed.Content.AccountID)
+	}
+	if parsed.Content.Version != 42 {
+		t.Fatalf("unexpected parsed Version: got %d, want 42", parsed.Content.Version)
+	}
+
+	client.dispatchMessage(realPayload)
+
+	if tradeEventCalls.Load() != 1 {
+		t.Fatalf("expected trade-event handler to be called once, got %d", tradeEventCalls.Load())
+	}
+	if modeEventCalls.Load() != 1 {
+		t.Fatalf("expected POSITION_MODE_UPDATE handler to be called once, got %d", modeEventCalls.Load())
+	}
+	if orderCalls.Load() != 1 {
+		t.Fatalf("expected order handler to be called once, got %d", orderCalls.Load())
+	}
+	if positionCalls.Load() != 1 {
+		t.Fatalf("expected position handler to be called once, got %d", positionCalls.Load())
+	}
+	if positionTermCalls.Load() != 1 {
+		t.Fatalf("expected positionTermList handler to be called once, got %d", positionTermCalls.Load())
+	}
+	if emptyCollateralCalls.Load() != 0 {
+		t.Fatalf("expected empty collateral group not to trigger handler, got %d", emptyCollateralCalls.Load())
 	}
 }
