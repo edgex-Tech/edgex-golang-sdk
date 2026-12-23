@@ -69,17 +69,18 @@ type Client struct {
 
 // ClientConfig holds the configuration for creating a new Client
 type ClientConfig struct {
-	BaseURL          string
-	AccountID        int64
-	SignerPriKey     string // EIP-712 private key for order signing
-	WalletPriKey     string // EIP-712 private key for withdrawal signing
-	SignerAddr       string // Signer address (auto-derived if not provided)
-	WalletAddr       string // Wallet address (auto-derived if not provided)
-	APIKey           string // HMAC API Key
-	APIPassphrase    string // HMAC API Passphrase
-	APISecret        string // HMAC API Secret
-	AuthHeaderKey    string // Custom auth header key (optional)
-	MetaDataCacheTTL *time.Duration
+	BaseURL           string
+	AccountID         int64
+	SignerPriKey      string   // EIP-712 private key for order signing
+	WalletPriKey      string   // EIP-712 private key for withdrawal signing
+	SignerAddr        string   // Signer address (auto-derived if not provided)
+	WalletAddr        string   // Wallet address (auto-derived if not provided)
+	AuthorizedSigners []string // Optional additional authorized account signer addresses for zero-trust orderHash verification
+	APIKey            string   // HMAC API Key
+	APIPassphrase     string   // HMAC API Passphrase
+	APISecret         string   // HMAC API Secret
+	AuthHeaderKey     string   // Custom auth header key (optional)
+	MetaDataCacheTTL  *time.Duration
 }
 
 // NewClient creates a new EdgeX SDK client
@@ -119,6 +120,7 @@ func NewClient(cfg *ClientConfig) (*Client, error) {
 
 	// Initialize sub-clients
 	client.Order = order.NewClient(client)
+	client.SetAuthorizedSigners(cfg.AuthorizedSigners)
 	client.Metadata = metadata.NewClient(client)
 	client.Account = account.NewClient(client)
 	client.Quote = quote.NewClient(client)
@@ -629,6 +631,19 @@ func (c *Client) CancelOrder(ctx context.Context, params *order.CancelOrderParam
 	return c.Order.CancelOrder(ctx, params)
 }
 
+// SetAuthorizedSigners configures additional authorized EVM signer addresses for this account
+// (alongside the client's trading signer and wallet address, if configured) for zero-trust orderHash verification.
+func (c *Client) SetAuthorizedSigners(signers []string) {
+	combined := make([]string, 0, len(signers)+1)
+	if walletAddr, err := c.ResolveWalletAddress(); err == nil && strings.TrimSpace(walletAddr) != "" {
+		combined = append(combined, walletAddr)
+	}
+	combined = append(combined, signers...)
+	if c.Order != nil {
+		c.Order.SetAuthorizedSigners(combined)
+	}
+}
+
 func (c *Client) ensureOrderContext(
 	ctx context.Context,
 	orderID string,
@@ -636,6 +651,7 @@ func (c *Client) ensureOrderContext(
 	needSide bool,
 	needPrice bool,
 	needSize bool,
+	needHash bool,
 ) (order.CachedOrderState, error) {
 	cached, _ := c.Order.GetCachedOrder(orderID)
 	missing := func(st order.CachedOrderState) bool {
@@ -643,6 +659,9 @@ func (c *Client) ensureOrderContext(
 			return true
 		}
 		if needSide && st.Side == "" {
+			return true
+		}
+		if needHash && st.OrderHash == "" && !st.HasRawOrder() {
 			return true
 		}
 		if st.OrderType == "" || st.OrderType == string(order.OrderTypeLimit) {
@@ -712,9 +731,10 @@ func (c *Client) AmendOrder(ctx context.Context, params *order.AmendOrderParams)
 	needContract := strings.TrimSpace(effective.ContractId) == ""
 	needPrice := !isConditional && strings.TrimSpace(effective.Price) == ""
 	needSize := !isConditional && strings.TrimSpace(effective.Size) == ""
+	needHash := strings.TrimSpace(effective.L2OrderHash) == ""
 
-	if needContract || needPrice || needSize {
-		cached, err := c.ensureOrderContext(ctx, effective.OrderId, needContract, false, needPrice, needSize)
+	if needContract || needPrice || needSize || needHash {
+		cached, err := c.ensureOrderContext(ctx, effective.OrderId, needContract, false, needPrice, needSize, needHash)
 		if err != nil {
 			return nil, err
 		}
@@ -758,9 +778,10 @@ func (c *Client) ChaseOrder(ctx context.Context, params *order.ChaseOrderParams)
 	hasBound := strings.TrimSpace(effective.L2PriceBound) != ""
 	needContract := strings.TrimSpace(effective.ContractId) == ""
 	needSide := !hasBound && strings.TrimSpace(effective.Side) == ""
+	needHash := strings.TrimSpace(effective.L2OrderHash) == ""
 
-	if needContract || needSide {
-		cached, err := c.ensureOrderContext(ctx, effective.OrderId, needContract, needSide, false, false)
+	if needContract || needSide || needHash {
+		cached, err := c.ensureOrderContext(ctx, effective.OrderId, needContract, needSide, false, false, needHash)
 		if err != nil {
 			return nil, err
 		}

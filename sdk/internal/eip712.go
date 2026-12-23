@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -114,6 +115,79 @@ func HashTypedData(typedData TypedData) (string, error) {
 		return "", fmt.Errorf("failed to hash typed data: %w", err)
 	}
 	return "0x" + hex.EncodeToString(digest), nil
+}
+
+// RecoverTypedDataSigner recovers the 0x-prefixed EVM address and EIP-712 digest for a 65-byte signature.
+func RecoverTypedDataSigner(typedData TypedData, signatureHex string) (string, string, error) {
+	digest, _, err := apitypes.TypedDataAndHash(typedData)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to hash typed data: %w", err)
+	}
+	cleaned := strings.TrimSpace(signatureHex)
+	cleaned = strings.TrimPrefix(strings.TrimPrefix(cleaned, "0x"), "0X")
+	sigBytes, err := hex.DecodeString(cleaned)
+	if err != nil || len(sigBytes) != 65 {
+		return "", "", fmt.Errorf("signature must be 65 bytes")
+	}
+	recSig := make([]byte, 65)
+	copy(recSig, sigBytes)
+	if recSig[64] >= 27 {
+		recSig[64] -= 27
+	}
+	if recSig[64] > 1 {
+		return "", "", fmt.Errorf("invalid signature recovery id: %d", sigBytes[64])
+	}
+	pubKey, err := crypto.SigToPub(digest, recSig)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to recover public key: %w", err)
+	}
+	return crypto.PubkeyToAddress(*pubKey).Hex(), "0x" + hex.EncodeToString(digest), nil
+}
+
+// JoinL2SignatureHex packs r, s, v signature fields into a 0x-prefixed 65-byte hex string.
+func JoinL2SignatureHex(r, s, v string) (string, error) {
+	padWord := func(raw string) (string, error) {
+		digits := strings.TrimSpace(raw)
+		digits = strings.TrimPrefix(strings.TrimPrefix(digits, "0x"), "0X")
+		if len(digits) == 0 || len(digits) > 64 {
+			return "", fmt.Errorf("invalid 32-byte word")
+		}
+		if len(digits)%2 == 1 {
+			digits = "0" + digits
+		}
+		if _, err := hex.DecodeString(digits); err != nil {
+			return "", err
+		}
+		return strings.Repeat("0", 64-len(digits)) + strings.ToLower(digits), nil
+	}
+	rWord, err := padWord(r)
+	if err != nil {
+		return "", fmt.Errorf("invalid signature r: %w", err)
+	}
+	sWord, err := padWord(s)
+	if err != nil {
+		return "", fmt.Errorf("invalid signature s: %w", err)
+	}
+	vTrim := strings.TrimSpace(v)
+	if vTrim == "" {
+		return "", fmt.Errorf("empty signature v")
+	}
+	var vNum uint64
+	if strings.HasPrefix(strings.ToLower(vTrim), "0x") {
+		vNum, err = strconv.ParseUint(vTrim[2:], 16, 8)
+	} else {
+		vNum, err = strconv.ParseUint(vTrim, 10, 8)
+	}
+	if err != nil {
+		return "", fmt.Errorf("invalid signature v: %w", err)
+	}
+	if vNum < 27 {
+		vNum += 27
+	}
+	if vNum != 27 && vNum != 28 {
+		return "", fmt.Errorf("unsupported signature v: %d", vNum)
+	}
+	return fmt.Sprintf("0x%s%s%02x", rWord, sWord, vNum), nil
 }
 
 // Keccak256Hex computes the Keccak-256 hash of data as a 0x-prefixed 32-byte hex string.

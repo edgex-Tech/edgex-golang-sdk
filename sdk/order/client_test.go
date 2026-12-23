@@ -469,8 +469,8 @@ func TestCreateOrderCachesLocalOrderHashForAmendAndChase(t *testing.T) {
 		bodies = append(bodies, body)
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/createOrder") {
-			// Server omits orderHash; SDK still caches locally computed EIP-712 digest.
-			_, _ = w.Write([]byte(`{"code":"SUCCESS","data":{"orderId":"3003"}}`))
+			// Even if server returns a bogus orderHash, SDK must keep its locally computed EIP-712 digest.
+			_, _ = w.Write([]byte(`{"code":"SUCCESS","data":{"orderId":"3003","orderHash":"0x` + strings.Repeat("ef", 32) + `"}}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"code":"SUCCESS","data":{"orderId":"3003","status":"AMENDMENT_ACCEPTED"}}`))
@@ -525,22 +525,130 @@ func TestCreateOrderCachesLocalOrderHashForAmendAndChase(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, strings.HasPrefix(amendHash, "0x"))
 	assert.Len(t, amendHash, 66)
+	assert.NotEqual(t, "0x"+strings.Repeat("ef", 32), amendHash)
 	assert.Equal(t, amendHash, bodies[2]["l2OrderHash"])
 }
 
-func TestGetOrdersByIDCachesOrderHashForAmend(t *testing.T) {
-	orderHash := "0x" + strings.Repeat("42", 32)
-	var gotAmendBody map[string]interface{}
+func buildSignedOrderFixture(
+	t *testing.T,
+	accountID int64,
+	privKey string,
+	meta *metadatapkg.MetaData,
+	orderID string,
+	price string,
+	size string,
+) (map[string]interface{}, string) {
+	t.Helper()
+	var capturedCreate map[string]interface{}
+	var capturedAmend map[string]interface{}
 
-	mockCli := newMockClient(12345, "0x59c6995e998f97a5a0044966f0945380f7d7f4fbcbe8f85f8f19853f51e7f7b4", "https://example.com", func(urlStr, method string, data map[string]interface{}, params map[string]string) (*http.Response, error) {
-		if strings.Contains(urlStr, "/getOrderById") {
+	helperCli := newMockClient(accountID, privKey, "https://example.com", func(urlStr, method string, data map[string]interface{}, params map[string]string) (*http.Response, error) {
+		if strings.Contains(urlStr, "/createOrder") {
+			capturedCreate = data
 			return &http.Response{
 				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(strings.NewReader(`{"code":"SUCCESS","data":[{"id":"4004","orderHash":"` + orderHash + `"}]}`)),
+				Body:       io.NopCloser(strings.NewReader(`{"code":"SUCCESS","data":{"orderId":"` + orderID + `"}}`)),
 				Header:     make(http.Header),
 			}, nil
 		}
-		gotAmendBody = data
+		capturedAmend = data
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"code":"SUCCESS","data":{"orderId":"` + orderID + `","status":"AMENDMENT_ACCEPTED"}}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+	hc := NewClient(helperCli)
+	coID := "co-" + orderID
+	_, err := hc.CreateOrder(context.Background(), &CreateOrderParams{
+		ContractId:    "10000001",
+		Price:         price,
+		Size:          size,
+		Type:          OrderTypeLimit,
+		Side:          OrderSideBuy,
+		ClientOrderId: &coID,
+	}, meta, decimal.RequireFromString(price))
+	require.NoError(t, err)
+
+	_, err = hc.AmendOrder(context.Background(), &AmendOrderParams{
+		ContractId: "10000001",
+		OrderId:    orderID,
+		Price:      price,
+		Size:       size,
+	}, meta)
+	require.NoError(t, err)
+
+	sigHex := strings.TrimPrefix(capturedCreate["l2Signature"].(string), "0x")
+	signerAddr, err := internal.DeriveAddressFromPrivateKey(privKey)
+	require.NoError(t, err)
+	trueHash := capturedAmend["l2OrderHash"].(string)
+
+	orderJSON := map[string]interface{}{
+		"id":            orderID,
+		"accountId":     strconv.FormatInt(accountID, 10),
+		"contractId":    "10000001",
+		"side":          OrderSideBuy,
+		"type":          string(OrderTypeLimit),
+		"price":         price,
+		"size":          size,
+		"clientOrderId": coID,
+		"expireTime":    capturedCreate["expireTime"],
+		"l2Nonce":       capturedCreate["l2Nonce"],
+		"l2ExpireTime":  capturedCreate["l2ExpireTime"],
+		"l2Value":       capturedCreate["l2Value"],
+		"l2Size":        capturedCreate["l2Size"],
+		"l2LimitFee":    capturedCreate["l2LimitFee"],
+		"signer":        signerAddr,
+		"l2Signature": map[string]interface{}{
+			"r": "0x" + sigHex[:64],
+			"s": "0x" + sigHex[64:128],
+			"v": "0x" + sigHex[128:130],
+		},
+		// Server returns a tampered orderHash that must NEVER be trusted.
+		"orderHash": "0x" + strings.Repeat("42", 32),
+	}
+	return orderJSON, trueHash
+}
+
+func TestGetOrdersByIDVerifiesOrderHashZeroTrustAndInitialL2(t *testing.T) {
+	primaryPrivKey := "0x59c6995e998f97a5a0044966f0945380f7d7f4fbcbe8f85f8f19853f51e7f7b4"
+	secondaryPrivKey := "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a"
+	evilPrivKey := "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6"
+
+	meta := testAmendmentMetaData()
+	meta.ContractList[0].DefaultTakerFeeRate = "0.0005"
+	meta.ContractList[0].DefaultMakerFeeRate = "0.0002"
+
+	// 1) Amended order signed by secondary authorized API signer: current l2_* was rewritten,
+	//    initialL2 preserves creation terms, and server's orderHash is bogus.
+	orderMap, trueHash := buildSignedOrderFixture(t, 12345, secondaryPrivKey, meta, "4004", "100.00", "1.0")
+	orderMap["initialL2"] = map[string]interface{}{
+		"l2Value":    orderMap["l2Value"],
+		"l2Size":     orderMap["l2Size"],
+		"l2LimitFee": orderMap["l2LimitFee"],
+	}
+	orderMap["price"] = "101.50"
+	orderMap["size"] = "2.5"
+	orderMap["l2Value"] = "253.75"
+	orderMap["l2Size"] = "2.5"
+	orderMap["l2LimitFee"] = "1"
+
+	evilOrderMap, _ := buildSignedOrderFixture(t, 12345, evilPrivKey, meta, "4005", "100.00", "1.0")
+
+	var gotAmendBodies []map[string]interface{}
+	mockCli := newMockClient(12345, primaryPrivKey, "https://example.com", func(urlStr, method string, data map[string]interface{}, params map[string]string) (*http.Response, error) {
+		if strings.Contains(urlStr, "/getOrderById") {
+			respBytes, _ := json.Marshal(map[string]interface{}{
+				"code": "SUCCESS",
+				"data": []interface{}{orderMap, evilOrderMap},
+			})
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(respBytes)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		gotAmendBodies = append(gotAmendBodies, data)
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Body:       io.NopCloser(strings.NewReader(`{"code":"SUCCESS","data":{"orderId":"4004","status":"AMENDMENT_ACCEPTED"}}`)),
@@ -548,20 +656,37 @@ func TestGetOrdersByIDCachesOrderHashForAmend(t *testing.T) {
 		}, nil
 	})
 
-	client := NewClient(mockCli)
-	_, err := client.GetOrdersByID(context.Background(), []string{"4004"})
+	secondaryAddr, err := internal.DeriveAddressFromPrivateKey(secondaryPrivKey)
 	require.NoError(t, err)
 
+	client := NewClient(mockCli)
+	client.SetAuthorizedSigners([]string{secondaryAddr})
+
+	_, err = client.GetOrdersByID(context.Background(), []string{"4004", "4005"})
+	require.NoError(t, err)
+
+	// Order 4004: initialL2 + authorized secondary signer -> recovers true creation digest (ignores bogus 0x42..42).
 	_, err = client.AmendOrder(context.Background(), &AmendOrderParams{
-		ContractId:      "10000001",
 		OrderId:         "4004",
 		Price:           "102.00",
-		Size:            "1.0",
 		ClientRequestId: "amend-from-read-1",
 		L2ExpireTime:    1893456000000,
-	}, testAmendmentMetaData())
+	}, meta)
 	require.NoError(t, err)
-	assert.Equal(t, orderHash, gotAmendBody["l2OrderHash"])
+	require.Len(t, gotAmendBodies, 1)
+	assert.Equal(t, trueHash, gotAmendBodies[0]["l2OrderHash"])
+	assert.Equal(t, "2.5", gotAmendBodies[0]["size"])
+
+	// Order 4005: signed by unauthorized evilPrivKey (even though order.signer == evilAddr) -> MUST reject!
+	_, err = client.AmendOrder(context.Background(), &AmendOrderParams{
+		OrderId:         "4005",
+		Price:           "102.00",
+		ClientRequestId: "amend-evil-1",
+		L2ExpireTime:    1893456000000,
+	}, meta)
+	require.NoError(t, err)
+	require.Len(t, gotAmendBodies, 2)
+	assert.NotContains(t, gotAmendBodies[1], "l2OrderHash")
 }
 
 func TestChaseOrderAutoCalculatesPriceBoundFromSideAndBestPrice(t *testing.T) {

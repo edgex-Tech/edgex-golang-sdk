@@ -27,15 +27,32 @@ type CachedOrderState struct {
 	Price      string
 	Size       string
 	OrderHash  string
+	rawOrder   *Order
+}
+
+// HasRawOrder reports whether a queried Order record is cached for zero-trust hash verification.
+func (s CachedOrderState) HasRawOrder() bool {
+	return s.rawOrder != nil
+}
+
+func (s CachedOrderState) isEmpty() bool {
+	return s.ContractID == "" &&
+		s.Side == "" &&
+		s.OrderType == "" &&
+		s.Price == "" &&
+		s.Size == "" &&
+		s.OrderHash == "" &&
+		s.rawOrder == nil
 }
 
 // Client represents the new order client without OpenAPI dependencies
 type Client struct {
 	c clientInterface
 
-	cacheMu       sync.Mutex
-	orderCache    map[string]CachedOrderState
-	orderCacheSeq []string
+	cacheMu           sync.Mutex
+	orderCache        map[string]CachedOrderState
+	orderCacheSeq     []string
+	authorizedSigners []string
 }
 
 type clientInterface interface {
@@ -84,10 +101,14 @@ func (c *Client) cacheOrderState(orderID string, update CachedOrderState, clearP
 	if v := strings.TrimSpace(update.OrderHash); v != "" {
 		entry.OrderHash = v
 	}
+	if update.rawOrder != nil {
+		orderCopy := *update.rawOrder
+		entry.rawOrder = &orderCopy
+	}
 	if clearPrice {
 		entry.Price = ""
 	}
-	if entry == (CachedOrderState{}) {
+	if entry.isEmpty() {
 		return
 	}
 	if !exists {
@@ -123,20 +144,287 @@ func derefString(p *string) string {
 	return *p
 }
 
+// SetAuthorizedSigners configures additional authorized EVM signer addresses for this account
+// (for example, wallet owner or secondary API signers) used during zero-trust orderHash recovery.
+func (c *Client) SetAuthorizedSigners(signers []string) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	copied := make([]string, 0, len(signers))
+	for _, s := range signers {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			copied = append(copied, trimmed)
+		}
+	}
+	c.authorizedSigners = copied
+}
+
+func (c *Client) authorizedSignerCandidates() []string {
+	var out []string
+	if addr, err := c.c.ResolveSignerAddress(); err == nil && strings.TrimSpace(addr) != "" {
+		out = append(out, strings.TrimSpace(addr))
+	}
+	c.cacheMu.Lock()
+	out = append(out, c.authorizedSigners...)
+	c.cacheMu.Unlock()
+	return out
+}
+
 func (c *Client) cacheOrders(orders []Order) {
 	for i := range orders {
 		if orders[i].Id == nil {
 			continue
 		}
+		orderCopy := orders[i]
+		// Never trust server-returned OrderHash directly; retain rawOrder so
+		// AmendOrder / ChaseOrder recomputes and ecrecover-verifies the creation hash.
 		c.cacheOrderState(*orders[i].Id, CachedOrderState{
 			ContractID: derefString(orders[i].ContractId),
 			Side:       derefString(orders[i].Side),
 			OrderType:  derefString(orders[i].Type),
 			Price:      derefString(orders[i].Price),
 			Size:       derefString(orders[i].Size),
-			OrderHash:  derefString(orders[i].OrderHash),
+			rawOrder:   &orderCopy,
 		}, false)
 	}
+}
+
+func isHexAddress40(addr string) bool {
+	trimmed := strings.TrimSpace(addr)
+	if len(trimmed) != 42 || (!strings.HasPrefix(trimmed, "0x") && !strings.HasPrefix(trimmed, "0X")) {
+		return false
+	}
+	for i := 2; i < 42; i++ {
+		ch := trimmed[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func orderedAuthorizedSigners(signers []string, hintedSigner string) []string {
+	unique := make([]string, 0, len(signers))
+	seen := make(map[string]int, len(signers))
+	for _, s := range signers {
+		trimmed := strings.TrimSpace(s)
+		if !isHexAddress40(trimmed) {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if _, exists := seen[lower]; exists {
+			continue
+		}
+		seen[lower] = len(unique)
+		unique = append(unique, trimmed)
+	}
+	hintLower := strings.ToLower(strings.TrimSpace(hintedSigner))
+	if hintLower == "" {
+		return unique
+	}
+	idx, ok := seen[hintLower]
+	if !ok || idx <= 0 {
+		return unique
+	}
+	reordered := make([]string, 0, len(unique))
+	reordered = append(reordered, unique[idx])
+	reordered = append(reordered, unique[:idx]...)
+	reordered = append(reordered, unique[idx+1:]...)
+	return reordered
+}
+
+func scaleNonNegExact(raw string, resolution decimal.Decimal) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	d, err := decimal.NewFromString(trimmed)
+	if err != nil || d.IsNegative() {
+		return "", false
+	}
+	scaled := d.Mul(resolution)
+	if !scaled.Equal(scaled.Truncate(0)) {
+		return "", false
+	}
+	return scaled.BigInt().String(), true
+}
+
+// ResolveOrderHash locally recomputes the creation LimitOrderParams EIP-712 digest
+// for ord (trying initialL2 and current l2 fields) and verifies ord.L2Signature via
+// ecrecover against authorizedSigners. It never trusts ord.OrderHash from the server.
+func ResolveOrderHash(
+	ord *Order,
+	metadata *metadatapkg.MetaData,
+	accountID int64,
+	authorizedSigners []string,
+) (string, bool) {
+	if ord == nil || ord.L2Signature == nil || metadata == nil || metadata.Global == nil {
+		return "", false
+	}
+	candidates := orderedAuthorizedSigners(authorizedSigners, derefString(ord.Signer))
+	if len(candidates) == 0 {
+		return "", false
+	}
+	sigHex, err := internal.JoinL2SignatureHex(
+		derefString(ord.L2Signature.R),
+		derefString(ord.L2Signature.S),
+		derefString(ord.L2Signature.V),
+	)
+	if err != nil {
+		return "", false
+	}
+	contract, quoteCoin, err := resolveOrderContractAndQuoteCoin(metadata, derefString(ord.ContractId))
+	if err != nil {
+		return "", false
+	}
+	contractResolution, err := parseResolutionDecimal(contract.Resolution, contract.StarkExResolution)
+	if err != nil {
+		return "", false
+	}
+	quoteResolution, err := parseResolutionDecimal(quoteCoin.Resolution, quoteCoin.StarkExResolution)
+	if err != nil {
+		return "", false
+	}
+	nonceStr := strings.TrimSpace(derefString(ord.L2Nonce))
+	if nonceStr == "" {
+		return "", false
+	}
+	for i := 0; i < len(nonceStr); i++ {
+		if nonceStr[i] < '0' || nonceStr[i] > '9' {
+			return "", false
+		}
+	}
+	expireTimeMs, err := strconv.ParseInt(strings.TrimSpace(derefString(ord.ExpireTime)), 10, 64)
+	if err != nil || expireTimeMs <= 0 {
+		return "", false
+	}
+	chainID := strings.TrimSpace(metadata.Global.NativeChainId)
+	if chainID == "" {
+		chainID = strings.TrimSpace(metadata.Global.ChainId)
+	}
+	verifyingContract := strings.TrimSpace(metadata.Global.ContractAddress)
+	if chainID == "" || verifyingContract == "" {
+		return "", false
+	}
+	typedDomain, err := internal.NewTypedDataDomain("EdgeX", "1", chainID, verifyingContract)
+	if err != nil {
+		return "", false
+	}
+
+	type signedTerms struct {
+		l2Size     string
+		l2Value    string
+		l2LimitFee string
+	}
+	var termCandidates []signedTerms
+	if ord.InitialL2 != nil {
+		termCandidates = append(termCandidates, signedTerms{
+			l2Size:     strings.TrimSpace(derefString(ord.InitialL2.L2Size)),
+			l2Value:    strings.TrimSpace(derefString(ord.InitialL2.L2Value)),
+			l2LimitFee: strings.TrimSpace(derefString(ord.InitialL2.L2LimitFee)),
+		})
+	}
+	termCandidates = append(termCandidates, signedTerms{
+		l2Size:     strings.TrimSpace(derefString(ord.L2Size)),
+		l2Value:    strings.TrimSpace(derefString(ord.L2Value)),
+		l2LimitFee: strings.TrimSpace(derefString(ord.L2LimitFee)),
+	})
+
+	assetCollateral := quoteCoin.CoinId
+	if assetCollateral == "" {
+		assetCollateral = contract.QuoteCoinId
+	}
+	isBuying := strings.EqualFold(strings.TrimSpace(derefString(ord.Side)), OrderSideBuy)
+	seenTerms := make(map[string]struct{}, len(termCandidates))
+
+	for _, terms := range termCandidates {
+		if terms.l2Size == "" || terms.l2Value == "" {
+			continue
+		}
+		feeStr := terms.l2LimitFee
+		if feeStr == "" {
+			feeStr = "0"
+		}
+		termKey := terms.l2Size + "|" + terms.l2Value + "|" + feeStr
+		if _, dup := seenTerms[termKey]; dup {
+			continue
+		}
+		seenTerms[termKey] = struct{}{}
+
+		amountSynthetic, ok1 := scaleNonNegExact(terms.l2Size, contractResolution)
+		amountCollateral, ok2 := scaleNonNegExact(terms.l2Value, quoteResolution)
+		amountFee, ok3 := scaleNonNegExact(feeStr, quoteResolution)
+		if !ok1 || !ok2 || !ok3 {
+			continue
+		}
+
+		for _, signer := range candidates {
+			typedData := internal.TypedData{
+				Types: internal.TypedDataTypes{
+					"EIP712Domain": []internal.TypedDataType{
+						{Name: "name", Type: "string"},
+						{Name: "version", Type: "string"},
+						{Name: "chainId", Type: "uint256"},
+						{Name: "verifyingContract", Type: "address"},
+					},
+					"OrderBase": []internal.TypedDataType{
+						{Name: "nonce", Type: "uint256"},
+						{Name: "signer", Type: "address"},
+						{Name: "accountId", Type: "uint64"},
+						{Name: "expirationTimestamp", Type: "uint256"},
+					},
+					"LimitOrderParams": []internal.TypedDataType{
+						{Name: "base", Type: "OrderBase"},
+						{Name: "amountSynthetic", Type: "int256"},
+						{Name: "amountCollateral", Type: "int256"},
+						{Name: "amountFee", Type: "uint256"},
+						{Name: "assetIdSynthetic", Type: "uint64"},
+						{Name: "assetIdCollateral", Type: "uint64"},
+						{Name: "isBuyingSynthetic", Type: "bool"},
+						{Name: "parentOrderHash", Type: "bytes32"},
+						{Name: "subOrderIndex", Type: "uint256"},
+					},
+				},
+				PrimaryType: "LimitOrderParams",
+				Domain:      typedDomain,
+				Message: internal.TypedDataMessage{
+					"base": map[string]interface{}{
+						"nonce":               nonceStr,
+						"signer":              signer,
+						"accountId":           strconv.FormatInt(accountID, 10),
+						"expirationTimestamp": strconv.FormatInt(expireTimeMs/1000, 10),
+					},
+					"amountSynthetic":   amountSynthetic,
+					"amountCollateral":  amountCollateral,
+					"amountFee":         amountFee,
+					"assetIdSynthetic":  contract.ContractId,
+					"assetIdCollateral": assetCollateral,
+					"isBuyingSynthetic": isBuying,
+					"parentOrderHash":   "0x0000000000000000000000000000000000000000000000000000000000000000",
+					"subOrderIndex":     "0",
+				},
+			}
+			recovered, digest, recErr := internal.RecoverTypedDataSigner(typedData, sigHex)
+			if recErr == nil && strings.EqualFold(recovered, signer) {
+				return digest, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (c *Client) resolveCachedOrderHash(orderID string, cached CachedOrderState, metadata *metadatapkg.MetaData) string {
+	if strings.TrimSpace(cached.OrderHash) != "" {
+		return strings.TrimSpace(cached.OrderHash)
+	}
+	if cached.rawOrder == nil {
+		return ""
+	}
+	hash, ok := ResolveOrderHash(cached.rawOrder, metadata, c.c.GetAccountID(), c.authorizedSignerCandidates())
+	if !ok {
+		return ""
+	}
+	c.cacheOrderState(orderID, CachedOrderState{OrderHash: hash}, false)
+	return hash
 }
 
 // CreateOrder creates a new order with the given parameters
@@ -462,17 +750,14 @@ func (c *Client) createOrderV2(ctx context.Context, params *CreateOrderParams, m
 		return nil, err
 	}
 	if res != nil && res.Data != nil && res.Data.OrderId != nil {
-		orderHash := localOrderHash
-		if res.Data.OrderHash != nil && strings.TrimSpace(*res.Data.OrderHash) != "" {
-			orderHash = strings.TrimSpace(*res.Data.OrderHash)
-		}
+		// Always cache the locally computed EIP-712 digest (zero-trust; never let a server response override it).
 		c.cacheOrderState(*res.Data.OrderId, CachedOrderState{
 			ContractID: params.ContractId,
 			Side:       params.Side,
 			OrderType:  string(params.Type),
 			Price:      price,
 			Size:       params.Size,
-			OrderHash:  orderHash,
+			OrderHash:  localOrderHash,
 		}, false)
 	}
 	return res, nil
@@ -744,7 +1029,7 @@ func (c *Client) AmendOrder(ctx context.Context, params *AmendOrderParams, metad
 
 	orderHash := strings.TrimSpace(params.L2OrderHash)
 	if orderHash == "" {
-		orderHash = cached.OrderHash
+		orderHash = c.resolveCachedOrderHash(params.OrderId, cached, metadata)
 	}
 
 	typedData, normalizedOrderHash, err := c.buildAmendmentTypedData(
@@ -890,7 +1175,7 @@ func (c *Client) ChaseOrder(ctx context.Context, params *ChaseOrderParams, metad
 
 	orderHash := strings.TrimSpace(params.L2OrderHash)
 	if orderHash == "" {
-		orderHash = cached.OrderHash
+		orderHash = c.resolveCachedOrderHash(params.OrderId, cached, metadata)
 	}
 
 	typedData, normalizedOrderHash, err := c.buildAmendmentTypedData(

@@ -54,6 +54,14 @@ type L2Signature struct {
 	V *string `json:"v,omitempty"`
 }
 
+// OrderInitialL2 holds the initial signed L2 limits preserved across amendments
+// so clients can locally recompute and ecrecover-verify the creation orderHash.
+type OrderInitialL2 struct {
+	L2Value    *string `json:"l2Value,omitempty"`
+	L2Size     *string `json:"l2Size,omitempty"`
+	L2LimitFee *string `json:"l2LimitFee,omitempty"`
+}
+
 // OpenTpSl represents open take-profit/stop-loss configuration
 type OpenTpSl struct {
 	TriggerPrice     *string `json:"triggerPrice,omitempty"`
@@ -135,9 +143,11 @@ type Order struct {
 	L2Value                   *string      `json:"l2Value,omitempty"`
 	L2Size                    *string      `json:"l2Size,omitempty"`
 	L2LimitFee                *string      `json:"l2LimitFee,omitempty"`
-	L2ExpireTime              *string      `json:"l2ExpireTime,omitempty"`
-	L2Signature               *L2Signature `json:"l2Signature,omitempty"`
-	OrderHash                 *string      `json:"orderHash,omitempty"`
+	L2ExpireTime              *string         `json:"l2ExpireTime,omitempty"`
+	L2Signature               *L2Signature    `json:"l2Signature,omitempty"`
+	Signer                    *string         `json:"signer,omitempty"`
+	InitialL2                 *OrderInitialL2 `json:"initialL2,omitempty"`
+	OrderHash                 *string         `json:"orderHash,omitempty"`
 	ExtraType                 *string      `json:"extraType,omitempty"`
 	ExtraDataJson             *string      `json:"extraDataJson,omitempty"`
 	Status                    *string      `json:"status,omitempty"`
