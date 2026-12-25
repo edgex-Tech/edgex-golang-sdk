@@ -109,17 +109,18 @@ func main() {
 
 ```go
 type ClientConfig struct {
-    BaseURL          string
-    AccountID        int64
-    SignerPriKey     string // EIP-712 signer private key for orders
-    WalletPriKey     string // EIP-712 wallet private key for withdraw / transfer
-    SignerAddr       string // Optional, auto-derived if empty
-    WalletAddr       string // Optional, auto-derived if empty
-    APIKey           string // HTTP HMAC API key
-    APIPassphrase    string // HTTP HMAC passphrase
-    APISecret        string // HTTP HMAC secret
-    AuthHeaderKey    string // Optional HTTP auth header prefix, default "edgeX"
-    MetaDataCacheTTL *time.Duration
+    BaseURL           string
+    AccountID         int64
+    SignerPriKey      string // EIP-712 signer private key for orders
+    WalletPriKey      string // EIP-712 wallet private key for withdraw / transfer
+    SignerAddr        string // Optional, auto-derived if empty
+    WalletAddr        string // Optional, auto-derived if empty
+    AuthorizedSigners []string // Optional, other signer addresses of the account (see "Orders created outside this client")
+    APIKey            string // HTTP HMAC API key
+    APIPassphrase     string // HTTP HMAC passphrase
+    APISecret         string // HTTP HMAC secret
+    AuthHeaderKey     string // Optional HTTP auth header prefix, default "edgeX"
+    MetaDataCacheTTL  *time.Duration
 }
 ```
 
@@ -146,9 +147,9 @@ Current code-based counts:
 | Area | Count |
 | --- | ---: |
 | Public HTTP | 9 |
-| Private HTTP | 30 |
+| Private HTTP | 33 |
 | WebSocket Paths | 2 |
-| Total HTTP | 39 |
+| Total HTTP | 42 |
 
 Module breakdown:
 
@@ -159,7 +160,7 @@ Module breakdown:
 | Funding | 2 | Accessed via `client.Funding` |
 | Account | 15 | Includes `GetPositionOrders`, `UpdateLeverageSetting`, `SetMarginMode` |
 | UnifiedAsset | 4 | Unified withdraw, deposit-data, and asset-flow helpers |
-| Order | 7 | Root client exposes 7 order operations |
+| Order | 10 | Includes `AmendOrder`, `ChaseOrder`, `GetOrderAmendmentByClientOrderId` |
 | Transfer | 4 | Includes `CreateTransferOut` |
 | WebSocket | 2 | Still `/api/v1/.../ws` |
 
@@ -169,9 +170,87 @@ This README keeps the stable summary. Fast-changing details are better maintaine
 
 For current examples, prefer:
 
+- `example/amend_chase/main.go`
 - `test/order/`
 - `test/integration/`
 - `test/ws/`
+
+### Amend and Chase Orders
+
+Active orders can be amended in place (`AmendOrder`) or chased to the current same-side best quote (`ChaseOrder`) with minimal boilerplate. The SDK automatically signs EIP-712 `AmendOrderParams`, caches each order's `ContractId`, `Side`, `Price`, `Size`, and `OrderHash` locally (falling back to `GetOrdersByID` on cache miss), and fetches live top-of-book depth to compute a tick-aligned `L2PriceBound` when omitted.
+
+```go
+// 1. Place a resting limit order
+orderResp, err := client.CreateOrder(ctx, &order.CreateOrderParams{
+	ContractId: "10000002", // ETHUSDT
+	Side:       order.OrderSideBuy,
+	Type:       order.OrderTypeLimit,
+	Price:      "2000.00",
+	Size:       "0.10",
+})
+if err != nil {
+	log.Fatal(err)
+}
+orderID := *orderResp.Data.OrderId
+
+// 2. Price-only amend (auto-reuses cached ContractId, Size, and L2OrderHash)
+amendPriceResp, err := client.AmendOrder(ctx, &order.AmendOrderParams{
+	OrderId: orderID,
+	Price:   "2010.00",
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+// 3. Size-only amend (auto-reuses the updated cached Price "2010.00")
+amendSizeResp, err := client.AmendOrder(ctx, &order.AmendOrderParams{
+	OrderId: orderID,
+	Size:    "0.15",
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+// 4. One-line chase to the current best bid (for single-RTT execution, also pass ContractId + L2PriceBound or Side + BestPrice,
+// plus L2OrderHash if this client did not create the order and has not verified its hash yet)
+chaseResp, err := client.ChaseOrder(ctx, &order.ChaseOrderParams{
+	OrderId: orderID,
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+// 5. Query amendment records using the returned clientRequestId values
+amendments, err := client.GetOrderAmendmentByClientOrderId(ctx, []string{
+	*amendPriceResp.Data.ClientRequestId,
+	*amendSizeResp.Data.ClientRequestId,
+	*chaseResp.Data.ClientRequestId,
+})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Printf("Amendment records: %+v\n", amendments.Data)
+```
+
+#### Orders created outside this client
+
+An amendment or chase signs the order's creation `orderHash`. For orders created by the same client instance, the hash is already cached. For any other order (created on the web, in the app, with another API key, or before a restart), the SDK recomputes the hash from the queried order and accepts it only if the order's signature recovers to an authorized signer. It never uses the `orderHash` returned by the server.
+
+By default, only the client's own trading signer and wallet address (when configured) are authorized. If your orders may be signed by other keys of the account, list their addresses:
+
+```go
+client, err := sdk.NewClient(&sdk.ClientConfig{
+	// ... other fields ...
+	AuthorizedSigners: []string{"0xYourOtherSignerAddress"},
+})
+
+// Or update the list later:
+client.SetAuthorizedSigners([]string{"0xYourOtherSignerAddress"})
+```
+
+- List only addresses you know belong to your account. Do not copy them from an order's `signer` field.
+- If the hash cannot be verified, the SDK does not return an error: it signs the amendment in the legacy format, without `orderHash`.
+- When the client has neither the hash nor an earlier query result for the order, and `L2OrderHash` is omitted, the SDK first makes one `GetOrdersByID` request, even if all other parameters are given. Pass `L2OrderHash` to avoid it.
 
 Minimal WebSocket example:
 
